@@ -156,6 +156,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.admission = adm;
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
+  bc.tower_demote_idle_s = o.vision_tower_idle_s;
   bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : arch_part_ms;
   bc.prefill_merge = o.prefill_merge;  // (a model whose calls take one sequence runs as with 1)
   bc.sample_threads = std::max(1, o.sample_threads);
