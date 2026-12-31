@@ -1,0 +1,104 @@
+<!-- AGENTS.md · the map for a coding agent (or a person) picking this work up. Read it before you change anything. -->
+# AGENTS.md
+
+How to work on Xenithium. The full rules are in [CONTRIBUTING.md](CONTRIBUTING.md); this file is the short map, the
+gates, and the task currently in flight.
+
+## What this is
+
+Xenithium is a C++20 / SYCL LLM inference engine for Intel discrete GPUs (Arc Pro B-series). Models live in
+`src/arch/<id>/` behind `model::Arch` and `core::StepModel`, kernels in `src/kernels/`, the server in `src/server/`
+and `src/serve/`. The vision encoder is a Qwen3-VL-family ViT: the tower in `src/arch/common/vision.*`, its kernels
+in `src/kernels/encoder/vit*`, the image processor in `src/model/vision.cpp`.
+
+## Before you edit: load the skills
+
+The contribution procedure ships as **skills** — `skills/<name>/SKILL.md` — written for coding agents and read as
+plain guides by people. Load every skill that matches your change **before you edit**; a reviewer checks the pull
+request against them. An agent that does not discover `skills/` on its own can be given these paths.
+
+| Your change | Skills you must use |
+| --- | --- |
+| A GPU kernel, or a CPU reference kernel | `skills/writing-a-kernel/SKILL.md`, `skills/checking-model-output/SKILL.md` |
+| Anything on a model's token path (runtime, loader, sampler, KV cache, batch engine, tokenizer, chat template) | `skills/checking-model-output/SKILL.md` |
+| A server setting (a flag, an `XEN_*` key, a default, a range, a refusal) | `skills/adding-a-setting/SKILL.md` |
+| A VRAM buffer added, resized or removed | `skills/sizing-memory/SKILL.md` |
+| A launch shape or constant tuned on one card | `skills/launch-profiles/SKILL.md` |
+| A new model, checkpoint or weight format | `skills/adding-a-model/SKILL.md` |
+| `README.md` or a page under `docs/` | `skills/documentation-maintenance/SKILL.md` |
+
+## Build and test
+
+The full build needs the oneAPI toolchain and Intel Arc cards. On a host without them, only the host-only code —
+the `xenithium_pack` kernel library, the `HOST` arch sources, `ctest -L host` — can be compiled and run; say so in
+the pull request and list the GPU gates you could not run.
+
+```bash
+scripts/install-deps.sh          # once: the oneAPI compiler, the GPU runtime, oneDNN
+source scripts/oneapi-env.sh
+cmake -S . -B build -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+scripts/build-host.sh            # incremental build into build/
+ctest --test-dir build -L host --output-on-failure
+scripts/test.sh                  # the host tests, then the GPU tests when no other process holds the cards
+```
+
+Warnings are errors. The GPU tests and model gates need Intel Arc Pro B-series cards.
+
+## Conventions (the short version — full rules in CONTRIBUTING.md)
+
+- **Opt-in and byte-equal.** A new feature is a switch, off by default. Switched off it reads nothing, books no
+  VRAM, launches nothing extra and leaves every output byte-equal. A change that alters a model's output stays
+  behind a switch unless the maintainers agree otherwise from its KL and speed tables.
+- **Settings** are parsed in one place (the catalog, `src/settings/catalog/`) and carried in the options struct; an
+  unsupported combination is refused with its reason.
+- **Code:** C++20, 2-space indent, lines to about 160 columns, `snake_case` functions and files, `CamelCase` types,
+  `kName` constants, a trailing `_` on members, namespaces `xenithium::<layer>`. A new file starts with
+  `// Xenithium · <what>`. `std::span` / `std::string_view`, `enum class`, `std::optional`, `[[nodiscard]]`,
+  designated initialisers, const-correct. Comments say why and what must stay true.
+- **Tests:** every behaviour change comes with its test; a bug fix comes with a test that fails before the fix.
+- **Commits:** subject `area: what changed`, where the area is an arch id or an engine part (`kernels`, `server`,
+  `vision`, `launch`, `docs`, `skills`, `repo`). English only. No dead or commented-out code.
+- **Pull requests:** against `dev/rc` (`master` holds releases). One topic per PR. The description has four
+  sections — Problem, How it works, Measured, Gates. Commit under a name and e-mail GitHub links to your account.
+
+## Hard constraints
+
+- **Production is off-limits.** A production deployment of this engine runs on a separate host. Never modify its
+  container, its config, or its running server, and never point a build, test or benchmark at it. Work in a branch,
+  isolated from it.
+- **Upstream is read-only to contributors.** Push feature branches to your fork and open the pull request from
+  there against `dev/rc`.
+- No Python at run time and no new third-party library without agreeing it in an issue first.
+
+## Task in flight: CPU vision (issue #149)
+
+> Handoff note — this section tracks work in progress on `feat/cpu-vision`. Update it as the work moves, and drop it
+> (or this whole file) from a pull request that should not carry it.
+
+**Goal.** An optional CPU vision encoder — a `--vision gpu|cpu` selector, or an `XEN_VISION_READER` setting — so a
+card can give the tower's ~1 GiB of VRAM back to the hot experts / KV pool while keeping image input. Vision stays
+enabled; the CPU path is an option, not a replacement. The reference behaviour: default to CPU on Intel Arc, "the
+card keeps all its memory for the model."
+
+**Branch.** `feat/cpu-vision`, based on `dev/rc`; pushed to the fork as the pull-request source.
+
+**Done.**
+- `src/kernels/encoder/vit_cpu.{hpp,cpp}` — the host bf16 GEMM `vit_linear_cpu`, mirroring `vit_linear`'s rounding
+  (bf16 bits in, fp32 accumulation and post-ops, one final rounding). It is in the encoder family's `REF` list, so
+  it compiles into the host-only `xenithium_pack` library the server links. A naive triple loop for now; an
+  AVX2 / AVX-512 BF16 GEMM is a follow-up.
+
+**Next.**
+1. A host CPU ViT tower mirroring the single-card path of `src/arch/common/vision.cpp` — embed, position grid, the
+   blocks (norm1 → qkv → rope → attention → proj+residual → norm2 → fc1+gelu → fc2+residual), then the merger —
+   built from `vit_linear_cpu` and the host references in `src/kernels/encoder/vit_ref.cpp`. Home it in
+   `src/arch/common/` as a `HOST` source (it compiles into `xenithium_model`, which links `xenithium_pack`).
+2. A settings knob in `src/settings/catalog/` plus plumbing in `src/serve/backend.cpp` (`vision_plan` /
+   `load_vision`) so the CPU path reserves no per-card VRAM.
+3. Tests: a host test of the tower against the goldens, and the identity gate proving the GPU path is unchanged
+   when the switch is off.
+
+**Gotchas.**
+- The GPU `vit_linear` / `vit_attention` are not bit-exact against a host loop; the gate is the whole tower against
+  the fp32 goldens. The host references in `vit_ref.cpp` are the bounded truth the kernels are checked against.
+- The tower goldens and the checkpoint are not in the repository; a full tower test needs them and the GPU toolchain.
