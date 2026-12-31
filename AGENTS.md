@@ -106,11 +106,30 @@ card keeps all its memory for the model."
   `XEN_VISION` is on; the option's initialiser is `gpu`, so off it reads nothing and is byte-equal. `test_settings`
   covers the capability gate per arch, the needs rule, the closed list's refusal and the default.
 
+- The backend plumbing that honours the setting (`src/serve/backend.cpp`, `include/xenithium/arch/common/
+  vision_store.hpp`, `vision_cpu_store.{hpp,cpp}`, the qwen35/qwen38 model setters). A `VisionStoreView` (an abstract
+  face) and a `VisionStoreHandle<Store>` (a forwarding handle) carry either store — the card's `ImageStore<VisionTower>`
+  or the host's `ImageStore<VisionCpuTower>` — through `load_vision`, the model's `set_vision` and the media hook, so
+  one path serves both and the GPU path stays byte-identical (the handle forwards every call; `log_vision` stays
+  concrete). `load_vision` returns a `VisionStoreView`; the `cpu` branch builds the host tower and books no per-card
+  tower VRAM (`vision_plan`'s `host_tower`), the `gpu` branch is unchanged but wrapped in the handle. `VisionCpuTower`
+  is the `ImageTower` face over `VisionTowerCpu` — one encode at a time, monolithic (the engine thread waits for the
+  whole encode; a split or a worker thread is a follow-up), the rows copied from a host staging buffer into every
+  card's pool. `tests/test_vision_cpu_store.cpp` (GPU) checks the tower's parts protocol, the pool rows ==
+  `VisionTowerCpu::encode` bit for bit, and the store/view end to end (add, prepare's id mapping, a second image's
+  row, encode-ahead, a hit, the never-fits refusal, stats) on synthetic weights, no checkpoint. Validated on the
+  grand: the full build (warnings as errors), `ctest -L host` (51/51) and the GPU `vision-cpu-store` test (29/29)
+  all pass.
+
 **Next.**
-1. Plumbing in `src/serve/backend.cpp` (`vision_plan` / `load_vision`) so the CPU path reserves no per-card VRAM — the
-   `XEN_VISION_READER` setting is in (Done, above); the backend that honours it is the other half.
-2. Tests: the tower against the goldens (needs the toolchain env and the checkpoint), and the identity gate proving
-   the GPU path is unchanged when the switch is off.
+1. The tower against the goldens and the identity gate proving the GPU path is unchanged when the switch is off. Both
+   need the toolchain env, the tower goldens and a checkpoint, none of which are in the repository or on the grand;
+   find them or defer.
+2. The pull request against `dev/rc` from the fork — four sections (Problem, How it works, Measured, Gates), listing
+   the GPU gates run (the full build, `ctest -L host`, `vision-cpu-store`) and the ones deferred (goldens, identity
+   gate). Drop this handoff section (or the file) from it.
+3. A follow-up: split the monolithic host encode into parts, or run it on a worker thread, so the engine thread does
+   not wait for a whole image — the budget is not spent in pieces today (`vision_cpu_store.hpp` documents this).
 
 **Gotchas.**
 - The GPU `vit_linear` / `vit_attention` are not bit-exact against a host loop; the gate is the whole tower against
