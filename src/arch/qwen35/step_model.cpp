@@ -1,6 +1,7 @@
 #include "xenithium/arch/qwen35/step_model.hpp"
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/common/vision_store.hpp"
 #include "xenithium/arch/muse_glimmer/vision_device.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/kernels/comm/wire.hpp"

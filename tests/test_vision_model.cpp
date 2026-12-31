@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/common/vision_store.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -164,6 +165,7 @@ int main(int argc, char **argv) {
   const auto ck = m::Checkpoint::open(dir);
   auto tower = std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, 4096);
   xenithium::arch::VisionStore store(fab, std::move(tower), vc, md.config().vocab, 4096);
+  xenithium::arch::VisionStoreHandle<xenithium::arch::VisionStore> view(store);  // the store behind the view the model takes
   const int64_t V = md.config().vocab;
 
   // control: a text-only prompt, vision off (no rope rows), then on (the same bits: delta 0 = the rope by position)
@@ -171,7 +173,7 @@ int main(int argc, char **argv) {
       "<|im_start|>user\nDescribe a red circle beside a blue square, then a planet seen from orbit.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
   const int steps = 24;
   const Run t_off = decode(md, 0, text_prompt, steps);
-  md.set_vision(&store);
+  md.set_vision(&view);
   const Run t_on = decode(md, 0, text_prompt, steps);
   bool same = t_on.reply == t_off.reply;
   for (size_t i = 0; i < t_on.lg.size() && same; ++i) same = t_on.lg[i] == t_off.lg[i];

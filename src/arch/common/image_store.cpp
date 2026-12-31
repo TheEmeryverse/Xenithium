@@ -23,7 +23,10 @@ void EncodeLog::print() const {
   else if (images > 0) what = std::format("{} images", images);
   if (frames > 0) what += std::format("{}{} video frames", what.empty() ? "" : " + ", frames);
   const EncodeTimes &t = times;
-  std::string where = t.cards == 1 ? "on 1 card" : std::format("on {} cards (k / v rows between them {:.1f}, merged rows to every card {:.1f})", t.cards, t.exchange_ms, t.gather_ms);
+  std::string where;  // where the encode ran
+  if (t.host) where = "on the host";
+  else if (t.cards == 1) where = "on 1 card";
+  else where = std::format("on {} cards (k / v rows between them {:.1f}, merged rows to every card {:.1f})", t.cards, t.exchange_ms, t.gather_ms);
   if (at_once > 1) where += std::format(", {} images at once", at_once);
   const std::string in_parts = parts > 1 ? std::format(" in {} parts", parts) : "";
   const util::ImageHostMs &h = host;

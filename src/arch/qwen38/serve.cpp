@@ -18,6 +18,7 @@
 #include <tuple>
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/common/vision_store.hpp"
 #include "xenithium/arch/qwen38/decode_ksplits.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
@@ -667,7 +668,7 @@ class Backend final : public serve::Backend {
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<Model> model_;
   std::unique_ptr<StepModelAdapter> adapter_;
-  std::unique_ptr<arch::VisionStore> vis_;  // --vision 1: destroyed before the fabric
+  std::unique_ptr<arch::VisionStoreView> vis_;  // --vision 1: destroyed before the fabric
   std::unique_ptr<server::MediaHook> hook_;
 };
 

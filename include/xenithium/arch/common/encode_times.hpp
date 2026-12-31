@@ -29,6 +29,7 @@ struct EncodeTimes {
   double exchange_ms = 0;
   double gather_ms = 0;
   double build_ms = 0;
+  bool host = false;  // the encode ran on the host (XEN_VISION_READER cpu): the log line says so, not "on N cards"
   // Profiling only (VisionTowerOptions::profile): the wall time per op kind, from a host wait after every op. The
   // waits keep the host from queueing ahead and run the cards one after another, so a profiled encode is slower than
   // an unprofiled one.

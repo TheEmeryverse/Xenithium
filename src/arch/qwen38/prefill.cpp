@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/common/vision_store.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -2093,7 +2094,7 @@ void Model::calib_logits(const int32_t *tokens, int m, const CalibState &in, con
 }
 
 // Image input (set_vision).
-void Model::set_vision(VisionStore *v) {
+void Model::set_vision(VisionStoreView *v) {
   if (v && v->cards() < static_cast<int>(fab_.size()))
     throw std::invalid_argument("qwen38 model: the image store holds rows on " + std::to_string(v->cards()) + " cards, the model gathers on " +
                                 std::to_string(fab_.size()));

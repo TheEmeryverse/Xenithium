@@ -177,6 +177,7 @@ EncodeTimes &EncodeTimes::operator+=(const EncodeTimes &o) {
   total_ms += o.total_ms, exchange_ms += o.exchange_ms, gather_ms += o.gather_ms, build_ms += o.build_ms;
   cards = std::max(cards, o.cards);
   parts += o.parts;
+  host = host || o.host;
   if (o.op_ms) {
     if (!op_ms) op_ms.emplace();  // value-initialised: zeros
     for (size_t i = 0; i < kTowerOps; ++i) (*op_ms)[i] += (*o.op_ms)[i];

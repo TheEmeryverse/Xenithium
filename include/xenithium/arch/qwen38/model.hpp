@@ -897,11 +897,12 @@ class Model {
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
   // at positions that are not multiples of 64).
   void set_gdn_scan(bool on) { opt_.gdn_scan = on; }
-  // Image input. Prompt ids >= the vocabulary name image rows of the store (arch::VisionStore): prefill calls map them
-  // for the device (encoding images on first use) and the embedding gathers read those rows; the PLE n-grams see the
-  // image token there. nullptr = text only. Throws when the store has no image rows on one of the model's cards.
-  void set_vision(VisionStore *v);
-  VisionStore *vision() const { return vis_; }
+  // Image input. Prompt ids >= the vocabulary name image rows of the store (the view over arch::VisionStore or
+  // arch::VisionCpuStore, XEN_VISION_READER): prefill calls map them for the device (encoding images on first use) and
+  // the embedding gathers read those rows; the PLE n-grams see the image token there. nullptr = text only. Throws when
+  // the store has no image rows on one of the model's cards.
+  void set_vision(VisionStoreView *v);
+  VisionStoreView *vision() const { return vis_; }
   bool moe_tp() const { return ms_.shape.tp; }
   StepProfile profile() const;
   // The decode step's module times under graph replay. XEN_DEC_PROFILE set (1): every recorded step graph carries a
@@ -1431,9 +1432,10 @@ class Model {
   size_t calib_stride_ = 0;
   uint8_t *calib_region_[kMaxCards] = {};
   bool pf_skip_ple_ = false;                 // pf_start: skip the host PLE rows (a calib layer that is not the PLE layer)
-  // image input (set_vision). The mapped ids' host buffers: a chunk's (pf_start), the drafter's next tokens
-  // (mtp_prefill_rows), the slice drafter's; each is rewritten only after the copies from it ran (pf_finish waits)
-  VisionStore *vis_ = nullptr;
+  // image input (set_vision): the store behind the view, and the mapped ids' host buffers: a chunk's (pf_start), the
+  // drafter's next tokens (mtp_prefill_rows), the slice drafter's; each is rewritten only after the copies from it ran
+  // (pf_finish waits)
+  VisionStoreView *vis_ = nullptr;
   std::vector<int32_t> vis_ids_, vis_next_, vis_tmp_;
   // M-RoPE (image input with the config's interleaved sections): the rope table on the host (the rows composed from),
   // the prompt call's composed rows (kMrLead + rows, uploaded to Card::Pf::mrope_rows). kMrLead: room before the call's
