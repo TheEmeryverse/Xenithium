@@ -82,6 +82,8 @@ xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize,
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(nemochonk-vision-host LIBS xenithium_model)  # NemoChonk's Pixtral config, sizing, OpenCV INTER_AREA pixels, patches, RoPE, markers
 target_compile_definitions(xenithium-test-nemochonk-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(vision-cpu LIBS xenithium_model)  # the CPU vision tower (issue #149): the loader on synthetic shards, the encode's determinism, threads, the degenerate input, the refusals
+xenithium_test(vision-cpu-real TIMEOUT 600 LIBS xenithium_model)  # the CPU tower on the real checkpoint (issue #149): the production weights loaded and one real image encoded on the host; skipped without XEN_TEST_MODEL
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
@@ -123,4 +125,5 @@ xenithium_test(vision GPU TIMEOUT 900 LIBS xenithium_arch)  # the encoder kernel
 target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(vision-model GPU TIMEOUT 900 LIBS xenithium_arch xenithium_text)  # the 27B's M-RoPE (decode == prefill after images, snapshots)
 target_compile_definitions(xenithium-test-vision-model PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(vision-cpu-store GPU TIMEOUT 300 LIBS xenithium_arch)  # the CPU vision store on the cards (issue #149): the tower's ImageTower face, the store over it, the view the model and the hook hold
 xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)

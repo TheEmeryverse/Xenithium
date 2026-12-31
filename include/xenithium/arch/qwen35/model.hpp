@@ -541,11 +541,12 @@ class Model {
   std::vector<std::vector<int32_t>> draft_batch(const int32_t *next, const std::vector<int> &depth);
   int64_t capacity() const { return cap_; }  // one request's most tokens (XEN_CONTEXT)
   // Image input (arch qwen35 with mrope_section; not the prefill slice scaffolds). Token ids >= the vocabulary name
-  // image rows of the store (VisionStore::prepare: encoded on first use; the embeddings read its pool) and take the
+  // image rows of the store (its prepare: encoded on first use; the embeddings read its pool) and take the
   // interleaved M-RoPE: 3-D positions for image rows (per-row rope rows of the prefill call), every later row of the
   // sequence at position + its delta (segment records' kSegRope, snapshots keep it). Before the first request.
-  void set_vision(VisionStore *store);
-  VisionStore *vision() const { return vis_; }
+  // The store behind the view: the card's (arch::VisionStore) or the host's (arch::VisionCpuStore), XEN_VISION_TOWER.
+  void set_vision(VisionStoreView *store);
+  VisionStoreView *vision() const { return vis_; }
   // Muse Glimmer: image rows without M-RoPE (its trunk uses plain 1-D rotary). Only the embedding gather is
   // extended; no rope rows / deltas are introduced, so a text-only Muse server keeps its exact text path.
   void set_muse_vision(muse_glimmer::MuseVisionStore *store);
@@ -1137,9 +1138,9 @@ class Model {
   std::vector<std::array<sycl::event, 2>> snap_stage_ev_;  // [card]: each staging buffer's last user done
   int snap_stage_next_ = 0;
   std::vector<SnapRec> snaps_;
-  // set_vision: the image store, the M-RoPE sections, the 1-D rope table on the host (the rope rows of a call are
-  // composed from it), a chunk's rope rows and its device ids
-  VisionStore *vis_ = nullptr;
+  // set_vision: the image store (the view over it), the M-RoPE sections, the 1-D rope table on the host (the rope
+  // rows of a call are composed from it), a chunk's rope rows and its device ids
+  VisionStoreView *vis_ = nullptr;
   muse_glimmer::MuseVisionStore *muse_vis_ = nullptr;
   model::Mrope mrope_;
   std::vector<uint16_t> rope_host_;

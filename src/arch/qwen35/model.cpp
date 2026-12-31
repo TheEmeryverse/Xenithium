@@ -3,6 +3,7 @@
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/common/vision_store.hpp"
 #include "xenithium/arch/muse_glimmer/vision_device.hpp"
 
 #include <algorithm>
@@ -3287,7 +3288,7 @@ void Model::qsa_track_from(int slot, int64_t pos) {
   trained_qsa3_->clear_open(slot);
 }
 
-void Model::set_vision(VisionStore *store) {
+void Model::set_vision(VisionStoreView *store) {
   if (!store) return;
   if (!mrope_cfg_) throw std::invalid_argument("qwen35 model: image input needs the interleaved M-RoPE config (mrope_section)");
   if (opt_.prefill_slices || opt_.prefill_attn_slices) throw std::invalid_argument("qwen35 model: image input runs the many-row prefill only");

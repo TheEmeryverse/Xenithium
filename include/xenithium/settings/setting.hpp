@@ -63,6 +63,7 @@ enum class Capability : uint8_t {
   draft_scheduling,
   onednn_prefill,
   vision,
+  cpu_vision,
   kv_lend,
   dense_step,
   gqa_prefill,

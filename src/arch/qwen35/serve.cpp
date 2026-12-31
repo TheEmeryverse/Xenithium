@@ -16,6 +16,7 @@
 
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/common/vision_store.hpp"
 #include "xenithium/arch/muse_glimmer/arch.hpp"
 #include "xenithium/arch/muse_glimmer/vision_device.hpp"
 #include "xenithium/arch/flint/arch.hpp"
@@ -646,7 +647,7 @@ class Backend final : public serve::Backend {
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<Model> model_;
   std::unique_ptr<StepModelAdapter> adapter_;
-  std::unique_ptr<arch::VisionStore> vis_;  // --vision 1: destroyed before the model and the fabric
+  std::unique_ptr<arch::VisionStoreView> vis_;  // --vision 1: destroyed before the model and the fabric
   std::unique_ptr<arch::muse_glimmer::MuseVisionStore> muse_vis_;  // Muse's tower, disjoint from the Qwen store
   std::unique_ptr<server::MediaHook> hook_;
 };

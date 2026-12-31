@@ -258,6 +258,40 @@ void test_needs() {
          "launch_values: an unused setting is launched at its default");
 }
 
+// XEN_VISION_TOWER: the capability gate (the two Qwen3-VL-family archs read it), the image-input needs rule, the
+// value's closed list, and qwen35's refusal of the dynamic placement (it has no extensible KV pool).
+void test_vision_tower() {
+  const st::Setting *s = st::catalog().find("XEN_VISION_TOWER");
+  expect(s && s->flag == "--vision-tower" && s->needs.has(st::Capability::vision) && s->needs.has(st::Capability::cpu_vision) && s->moves_memory &&
+             st::catalog().default_of(*s) == "gpu" && serve::Options{}.vision_tower == "gpu",
+         "XEN_VISION_TOWER: a choice the memory plan reads, default gpu, the option's initialiser the same");
+  expect(unused_on("qwen38", "XEN_VISION_TOWER", {{"XEN_VISION", "1"}}).empty() &&
+             unused_on("qwen35", "XEN_VISION_TOWER", {{"XEN_VISION", "1"}}).empty(),
+         "needs: the Qwen family's two archs read it with image input on");
+  expect(unused_on("qwen38", "XEN_VISION_TOWER", {}) == "needs image input on" &&
+             unused_on("qwen38", "XEN_VISION_TOWER", {{"XEN_VISION", "0"}}) == "needs image input on",
+         "needs: image input off greys it with its why, at the defaults too");
+  for (const char *arch : {"llama", "muse_glimmer", "nemochonk", "flint"})
+    expect(unused_on(arch, "XEN_VISION_TOWER", {{"XEN_VISION", "1"}}) == std::string("ignored for ") + arch,
+           std::string(arch) + ": no CPU vision capability, the setting is ignored even with image input on");
+  expect(!finding_on(check_on("qwen38", {{"XEN_VISION", "1"}, {"XEN_VISION_TOWER", "gpu"}}), "XEN_VISION_TOWER") &&
+             !finding_on(check_on("qwen38", {{"XEN_VISION", "1"}, {"XEN_VISION_TOWER", "dynamic"}}), "XEN_VISION_TOWER") &&
+             !finding_on(check_on("qwen38", {{"XEN_VISION", "1"}, {"XEN_VISION_TOWER", "cpu"}}), "XEN_VISION_TOWER"),
+         "the value: qwen38 takes gpu, dynamic and cpu quietly");
+  const st::Report refused = check_on("qwen38", {{"XEN_VISION", "1"}, {"XEN_VISION_TOWER", "npu"}});
+  const st::Finding *bad = finding_on(refused, "XEN_VISION_TOWER");
+  expect(bad && bad->rule == "value.choice" && bad->severity == st::Severity::error && has(bad->message, "cpu, dynamic, gpu"),
+         "the value: a word outside the list is refused with the list (" + (bad ? bad->message : std::string()) + ")");
+  // qwen35 has no extensible KV pool: the dynamic placement is refused there, the card and host placements are not
+  expect(!finding_on(check_on("qwen35", {{"XEN_VISION", "1"}, {"XEN_VISION_TOWER", "gpu"}}), "XEN_VISION_TOWER") &&
+             !finding_on(check_on("qwen35", {{"XEN_VISION", "1"}, {"XEN_VISION_TOWER", "cpu"}}), "XEN_VISION_TOWER"),
+         "qwen35: gpu and cpu run");
+  const st::Report dyn = check_on("qwen35", {{"XEN_VISION", "1"}, {"XEN_VISION_TOWER", "dynamic"}});
+  const st::Finding *narrow = finding_on(dyn, "XEN_VISION_TOWER");
+  expect(narrow && narrow->rule == "model.narrow" && narrow->severity == st::Severity::error,
+         "qwen35: the dynamic placement is refused (no extensible KV pool)");
+}
+
 void test_refuses_and_warns() {
   expect(finding(check_on("qwen38", {{"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "9"}}), "step-rows.eight-holds-eight"), "refuses: fires when it holds");
   expect(!finding(check_on("qwen38", {{"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "8"}}), "step-rows.eight-holds-eight"), "refuses: quiet when it does not");
@@ -683,6 +717,7 @@ int main() {
   test_listed();
   test_rule_tables();
   test_needs();
+  test_vision_tower();
   test_refuses_and_warns();
   test_unsupported();
   test_tp_split();

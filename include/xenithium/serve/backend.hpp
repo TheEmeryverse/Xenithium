@@ -97,7 +97,8 @@ std::unique_ptr<Backend> open_backend(const Options &opt, const model::ModelConf
 memory::Plan plan_backend(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id, memory::CardFigures figures);
 
 // --vision 1: the tower's per-card bytes (weights + scratch at the largest image) plus the image rows every card holds,
-// for a load on `cards` cards; on = false with --vision 0. Throws OptionError when the checkpoint has no vision tower.
+// for a load on `cards` cards; on = false with --vision 0. With XEN_VISION_TOWER cpu the tower's weights are in host
+// RAM: only the image rows' bytes are booked per card. Throws OptionError when the checkpoint has no vision tower.
 struct VisionPlan {
   bool on = false;
   model::VisionConfig vc;
@@ -108,13 +109,14 @@ struct VisionPlan {
   double max_gib() const { return gib.empty() ? 0.0 : *std::max_element(gib.begin(), gib.end()); }
 };
 VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int cards);
-// The tower + store of a plan on the fabric (after the model loaded), the store's cap set, the load line logged.
-std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab);
+// The tower + store of a plan on the fabric (after the model loaded), the store's cap set, the load line logged: the
+// store behind the view - the card's tower (XEN_VISION_TOWER gpu) or the host's (cpu). The handle owns the store.
+std::unique_ptr<arch::VisionStoreView> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab);
 
-// The MediaHook over an arch's VisionStore: the image processor (model:preprocess at the store's max_pixels)
+// The MediaHook over an arch's vision store: the image processor (model:preprocess at the store's max_pixels)
 // on the server's prepare thread, then the store's registration (400 for an image the rows can never hold, 503 while
 // running requests hold every row).
-std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, const Options &o);
+std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStoreView &store, const Options &o);
 // "server: vision..." the load line of an arch that loaded its tower.
 void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_per_card, double load_s);
 // The HTTP status a media hook answers when the image store refuses an image: 400 for one that can never fit (the

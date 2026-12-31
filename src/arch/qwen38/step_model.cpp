@@ -8,6 +8,7 @@
 #include <string>
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/common/vision_store.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/util/env.hpp"
@@ -85,7 +86,7 @@ void StepModelAdapter::prefill_inputs_abort() {
 }
 
 StepModelAdapter::TowerFacts StepModelAdapter::tower_facts() const {
-  const VisionStore *v = m_.vision();
+  const VisionStoreView *v = m_.vision();
   return v && v->tower_dynamic() ? TowerFacts{true, v->tower_resident(), v->tower_bytes(), v->tower_host_bytes()} : TowerFacts{};
 }
 

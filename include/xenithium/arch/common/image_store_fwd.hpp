@@ -17,4 +17,8 @@ class ImageStore;
 class VisionTower;
 using VisionStore = ImageStore<VisionTower>;  // the Qwen3-VL-family tower's (common/vision.hpp)
 
+// The vision store behind one pointer, over any tower (vision_store.hpp: the view and the forwarding handle). The
+// model's headers hold it by pointer; the .cpp files that call through it include vision_store.hpp.
+class VisionStoreView;
+
 }  // namespace xenithium::arch
