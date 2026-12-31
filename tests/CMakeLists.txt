@@ -21,6 +21,9 @@ xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals 
 xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
+xenithium_test(kv-sizing LIBS xenithium_model xenithium_rt)  # the extensible KV pool: sizing under --gpu-memory-utilization from scripted free memory, the override, the usage accounting, vLLM's boot line and vllm:cache_config_info, the virtual memory region (host backend), the page pool growing in place
+xenithium_test(kv-resize-host TIMEOUT 120 LIBS xenithium_serve xenithium_model xenithium_rt)  # the extensible KV pool the vLLM way: util 1.0 sizing on a TP2 card (KV lending is not an input), the resize plan, KvPages::shrink, VmmRegion::release over whole chunks, the lend layout cut again for a moved pool, the grow / shrink protocol over the real pieces, BatchEngine::kv_resize between steps over a stub model with a real page pool
+xenithium_test(vision-tower-host TIMEOUT 120 LIBS xenithium_serve xenithium_model xenithium_rt)  # the vision tower's placement (--vision-tower dynamic): core::TowerPlacement over counters (promote on an image prompt, the idle release, the KV pool's room taken and given back, the hold-off, a failed upload, the setters), BatchEngine over a stub model with a real page pool and a VRAM ledger (image prompts wait and are served, a pool held by running requests, the streams beside, a request during an upload, a fixed pool)
 xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)

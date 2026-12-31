@@ -8985,6 +8985,13 @@ std::string str_at(const json::Value &v, std::initializer_list<const char *> pat
   return p->is_string() ? p->str : std::string();
 }
 
+bool bool_at(const json::Value &v, std::initializer_list<const char *> path) {
+  const json::Value *p = &v;
+  for (const char *k : path)
+    if (!(p = p->get(k))) return false;
+  return p->is_bool() ? p->b : false;
+}
+
 // The events of an SSE stream read for `ms` from an open connection, and its heartbeat comment lines.
 struct SseRead {
   std::vector<std::pair<std::string, json::Value>> events;
@@ -9865,6 +9872,180 @@ void test_drain(const std::string &tokdir) {
   expect(str_at(st, {"state"}) == "draining", "console: status says draining");
 }
 
+// vLLM's runtime control (--enable-runtime-control): off, the routes are 404; on, GET /runtime_control reads the pool, POST
+// /runtime_control/kv.resize and kv.fit hand the ask to the engine and answer what it did (409 with the reason on a refusal),
+// a bad body is 400, and /metrics carries vllm:num_gpu_blocks of the live pool. The tower's verbs are the same: tower = false
+// is an engine without a dynamic one (the base class refuses); else its asks are kept and it answers tower_next.
+struct ResizeEngine final : core::Engine {
+  explicit ResizeEngine(core::StubEngine &s) : stub(s) {}
+  core::StubEngine &stub;
+  std::mutex mu;
+  std::vector<xenithium::memory::KvResizeAsk> asks;
+  xenithium::memory::KvResizeResult next;
+  // the vision tower (tower.set / promote / demote)
+  bool tower = false;
+  std::vector<core::Engine::TowerAsk> tower_asks;
+  core::Engine::TowerResult tower_next;
+  void start(core::EventSink *sink) override { stub.start(sink); }
+  void stop() override { stub.stop(); }
+  void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override { stub.submit(id, std::move(prompt), p); }
+  void cancel(uint64_t id) override { stub.cancel(id); }
+  core::Stats stats() const override {
+    core::Stats st = stub.stats();
+    st.kv_pool_tokens = 1024 * 64, st.kv_used_tokens = 100 * 64, st.kv_cached_free_tokens = 20 * 64, st.kv_committed_bytes = 12345;
+    st.kv_resize_grows = 2, st.kv_resize_shrinks = 1, st.kv_resize_refusals = 3;
+    if (tower) {
+      st.tower.present = true, st.tower.place = "host", st.tower.policy = "dynamic", st.tower.demote_idle_s = 1800, st.tower.card_reserve_mib = 128;
+      st.tower.bytes_per_card = 1000ull << 20, st.tower.host_bytes = 900ull << 20, st.tower.promotions = 3, st.tower.demotions = 2, st.tower.failed_promotions = 1;
+    }
+    return st;
+  }
+  core::Engine::TowerResult tower_op(const core::Engine::TowerAsk &a) override {
+    if (!tower) return core::Engine::tower_op(a);
+    std::lock_guard<std::mutex> lk(mu);
+    tower_asks.push_back(a);
+    return tower_next;
+  }
+  const core::ModelInfo &model() const override { return stub.model(); }
+  xenithium::memory::KvResizeResult kv_resize(const xenithium::memory::KvResizeAsk &a) override {
+    std::lock_guard<std::mutex> lk(mu);
+    asks.push_back(a);
+    return next;
+  }
+};
+
+void test_runtime_control(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    Running r;
+    start_server(r, eng, tok, chat.get());
+    const int port = r.srv->port();
+    expect(raw_call(port, "GET", "/runtime_control").status == 404 && raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":64}").status == 404 && eng.asks.empty(),
+           "runtime control: without --enable-runtime-control the routes are 404 and the engine is never asked");
+  }
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  ResizeEngine eng(stub);
+  Running r;
+  start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; });
+  const int port = r.srv->port();
+  const json::Value g = json_of(raw_call(port, "GET", "/runtime_control"));
+  expect(str_at(g, {"schema"}) == "xenithium.runtime_control/1" && num_at(g, {"kv", "blocks"}) == 1024 && num_at(g, {"kv", "blocks_used"}) == 80 && num_at(g, {"kv", "blocks_cached_free"}) == 20 &&
+             num_at(g, {"kv", "blocks_free"}) == 924 && num_at(g, {"kv", "committed_bytes_per_card"}) == 12345 && num_at(g, {"kv", "resizes_refused"}) == 3,
+         "runtime control: GET reads the pool (blocks 1024, 80 held by requests, 20 parked, 924 free)");
+  expect(raw_call(port, "POST", "/runtime_control").status == 405 && raw_call(port, "GET", "/runtime_control/kv.resize").status == 405 && raw_call(port, "GET", "/runtime_control/nope").status == 404,
+         "runtime control: wrong methods are 405, an unknown verb 404");
+  expect(raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{}").status == 400 && raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":0}").status == 400 &&
+             raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":1.5}").status == 400 && raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":8,\"partial\":\"yes\"}").status == 400 &&
+             raw_call(port, "POST", "/runtime_control/kv.resize", {}, "[1]").status == 400 && eng.asks.empty(),
+         "runtime control: kv.resize needs blocks >= 1 as an integer, booleans as booleans, an object body: else 400, the engine not asked");
+  eng.next.ok = true, eng.next.verdict = "shrink", eng.next.blocks_before = 1024, eng.next.blocks_after = 768, eng.next.released_bytes = 1 << 30, eng.next.evicted_parked = 2;
+  RawReply ok = raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":768,\"partial\":true,\"evict_parked\":true}");
+  json::Value v = json_of(ok);
+  expect(ok.status == 200 && eng.asks.size() == 1 && eng.asks[0].kind == xenithium::memory::KvResizeAsk::Kind::blocks && eng.asks[0].blocks == 768 && eng.asks[0].partial && eng.asks[0].evict_parked &&
+             str_at(v, {"verdict"}) == "shrink" && num_at(v, {"blocks_after"}) == 768 && num_at(v, {"released_bytes_per_card"}) == (1 << 30) && num_at(v, {"parked_dropped"}) == 2,
+         "runtime control: kv.resize hands blocks, partial and evict_parked to the engine and answers what it did (200)");
+  eng.next = {};
+  eng.next.reason = "pages up to block 900 are held";
+  eng.next.blocks_before = eng.next.blocks_after = 1024;
+  RawReply no = raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":256}");
+  v = json_of(no);
+  expect(no.status == 409 && str_at(v, {"verdict"}) == "refused" && str_at(v, {"reason"}).find("held") != std::string::npos && !v.get("ok")->b, "runtime control: a refusal is 409 with the reason");
+  eng.next = {};
+  eng.next.ok = true, eng.next.verdict = "grow", eng.next.blocks_before = 768, eng.next.blocks_after = 1500;
+  RawReply fit = raw_call(port, "POST", "/runtime_control/kv.fit");
+  expect(fit.status == 200 && eng.asks.size() == 3 && eng.asks[2].kind == xenithium::memory::KvResizeAsk::Kind::fit && num_at(json_of(fit), {"blocks_after"}) == 1500,
+         "runtime control: kv.fit with no body asks the engine for a fit");
+  const auto m = xenithium::http::request("GET", "http://127.0.0.1:" + std::to_string(port) + "/metrics", "", 10);
+  expect(m.body.find("vllm:num_gpu_blocks{model_name=") != std::string::npos && m.body.find("} 1024\n") != std::string::npos &&
+             m.body.find("xenithium:kv_pool_committed_bytes") != std::string::npos && m.body.find("xenithium:kv_pool_grows_total") != std::string::npos &&
+             m.body.find("xenithium:kv_pool_shrinks_total") != std::string::npos && m.body.find("xenithium:kv_resize_refusals_total") != std::string::npos,
+         "runtime control: /metrics has vllm:num_gpu_blocks (the live pool, 1024) and the pool's resize counters");
+}
+
+// The tower's routes: POST /runtime_control/tower.set hands the body to the engine, tower.promote / tower.demote ask without a
+// body, GET /runtime_control reads the tower; an engine without a dynamic one reports dynamic false and the verbs are refused
+// (409, restart_required). Routes off: 404.
+void test_tower_routes(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    eng.tower = true;
+    Running r;
+    start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; });
+    const int port = r.srv->port();
+    json::Value g = json_of(raw_call(port, "GET", "/runtime_control"));
+    expect(bool_at(g, {"tower", "dynamic"}) && str_at(g, {"tower", "policy"}) == "dynamic" && str_at(g, {"tower", "place"}) == "host" && num_at(g, {"tower", "demote_idle_s"}) == 1800 &&
+               num_at(g, {"tower", "bytes_per_card"}) == 1000.0 * 1048576 && num_at(g, {"tower", "promotions"}) == 3 && num_at(g, {"tower", "failed_promotions"}) == 1,
+           "tower routes: GET /runtime_control reads the tower (dynamic, in host memory, 1000 MiB a card, 3 promotions)");
+    eng.tower_next.ok = true;
+    eng.tower_next.changes["policy"] = {"dynamic", "card"};
+    eng.tower_next.changes["demote_idle_s"] = {"1800", "60"};
+    RawReply ok = raw_call(port, "POST", "/runtime_control/tower.set", {}, "{\"policy\":\"card\",\"demote_idle_s\":60,\"card_reserve_mib\":256}");
+    json::Value v = json_of(ok);
+    const json::Value *chg = v.get("changes");
+    const json::Value *pol = chg ? chg->get("policy") : nullptr;
+    expect(ok.status == 200 && eng.tower_asks.size() == 1 && eng.tower_asks[0].op == core::Engine::TowerAsk::Op::set && eng.tower_asks[0].policy == "card" &&
+               eng.tower_asks[0].demote_idle_s == 60.0 && eng.tower_asks[0].card_reserve_mib == 256 && bool_at(v, {"ok"}) && pol && pol->is_array() && pol->arr.size() == 2 &&
+               pol->arr[0].str == "dynamic" && pol->arr[1].str == "card" && bool_at(v, {"tower", "dynamic"}),
+           "tower routes: tower.set hands policy, demote_idle_s and card_reserve_mib to the engine and answers the changes (200)");
+    expect(raw_call(port, "POST", "/runtime_control/tower.promote").status == 200 && eng.tower_asks.size() == 2 && eng.tower_asks[1].op == core::Engine::TowerAsk::Op::promote &&
+               raw_call(port, "POST", "/runtime_control/tower.demote", {}, "{}").status == 200 && eng.tower_asks.size() == 3 && eng.tower_asks[2].op == core::Engine::TowerAsk::Op::demote,
+           "tower routes: tower.promote and tower.demote ask the engine (no body needed)");
+    const size_t asked = eng.tower_asks.size();
+    bool all400 = true;
+    for (const char *bad : {"{\"policy\":3}", "{\"demote_idle_s\":-1}", "{\"demote_idle_s\":\"5\"}", "{\"card_reserve_mib\":-2}", "{\"card_reserve_mib\":1.5}", "{\"bogus\":1}", "[1]"})
+      all400 &= raw_call(port, "POST", "/runtime_control/tower.set", {}, bad).status == 400;
+    all400 &= raw_call(port, "POST", "/runtime_control/tower.promote", {}, "{\"policy\":\"card\"}").status == 400;
+    expect(all400 && eng.tower_asks.size() == asked, "tower routes: a wrong type, a negative number, an unknown key or a body on promote / demote is 400, the engine not asked");
+    eng.tower_next = {};
+    eng.tower_next.reason = "policy host is not in this engine: the tower has no CPU encode path";
+    RawReply no = raw_call(port, "POST", "/runtime_control/tower.set", {}, "{\"policy\":\"host\"}");
+    v = json_of(no);
+    expect(no.status == 409 && !bool_at(v, {"ok"}) && str_at(v, {"reason"}).find("policy host") != std::string::npos, "tower routes: a refusal is 409 with the reason");
+    expect(raw_call(port, "GET", "/runtime_control/tower.set").status == 405 && raw_call(port, "GET", "/runtime_control/tower.promote").status == 405, "tower routes: the verbs are POST only");
+    const auto mt = xenithium::http::request("GET", "http://127.0.0.1:" + std::to_string(port) + "/metrics", "", 10);
+    auto val = [&](const std::string &name) {
+      const size_t at = mt.body.find("\n" + name + "{");
+      if (at == std::string::npos) return -1.0;
+      const size_t q = mt.body.find("} ", at);
+      return q == std::string::npos ? -1.0 : std::stod(mt.body.substr(q + 2));
+    };
+    expect(val("xenithium:vision_tower_resident") == 0 && val("xenithium:vision_tower_promotions_total") == 3 && val("xenithium:vision_tower_demotions_total") == 2 &&
+               val("xenithium:vision_tower_failed_promotions_total") == 1 && val("xenithium:vision_tower_bytes_per_card") == 1000.0 * 1048576,
+           "tower routes: /metrics carries the tower's place and its counters");
+  }
+  {  // an engine without a dynamic tower: the state says so, the verbs are refused (409, restart_required)
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    Running r;
+    start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; });
+    const int port = r.srv->port();
+    expect(!bool_at(json_of(raw_call(port, "GET", "/runtime_control")), {"tower", "dynamic"}), "tower routes: without a dynamic tower GET reports dynamic false");
+    RawReply no = raw_call(port, "POST", "/runtime_control/tower.promote");
+    const json::Value v = json_of(no);
+    expect(no.status == 409 && bool_at(v, {"restart_required"}) && str_at(v, {"reason"}).find("no dynamic vision tower") != std::string::npos && eng.tower_asks.empty(),
+           "tower routes: without a dynamic tower tower.promote is 409, 'no dynamic vision tower in this engine'");
+  }
+  {  // routes off: 404
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    eng.tower = true;
+    Running r;
+    start_server(r, eng, tok, chat.get());
+    expect(raw_call(r.srv->port(), "POST", "/runtime_control/tower.promote").status == 404 && eng.tower_asks.empty(), "tower routes: without --enable-runtime-control tower.promote is 404");
+  }
+}
+
+
 // XEN_API_KEYS_FILE: a key names its client; with require, no key (or a disabled one) gets 401 and the admin token
 // passes; the file is re-read when it changes; a broken rewrite keeps the keys; a broken file stops the start.
 void test_api_keys(const std::string &tokdir) {
@@ -10286,6 +10467,8 @@ int main() {
   test_timings(dir);
   test_events_stream(dir);
   test_drain(dir);
+  test_runtime_control(dir);
+  test_tower_routes(dir);
   test_loopback_admin(dir);
   test_bearer_backoff(dir);
   test_queue_auto(dir);
