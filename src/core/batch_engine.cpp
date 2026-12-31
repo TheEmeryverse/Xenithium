@@ -182,9 +182,18 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
           // At one context (a single slot's whole pool) the pool is not stuck: the pages above the resident sequence's high water
           // are free, and the sequence's own KV is kept (save, don't drop) by flooring the shrink at the high water and evicting nothing.
           const bool at_least = pool <= ks.least;
-          if (at_least && ks.high_water >= pool)
-            return "the KV pool is at one context: its sequence's KV is kept and its free pages are given, but the cards still lack the " +
-                   std::to_string(need >> 20) + " MiB the tower needs";
+          if (at_least && ks.high_water >= pool) {
+            // A full pool: the resident sequence holds every page, so the free-page shrink has nothing to give. Park the KV to host
+            // RAM, give the pool's whole physical memory back, and let the tower take the VRAM; take_back copies the KV back when the
+            // tower is released. The text requests wait for the encode (the engine blocks the prompt that asked).
+            if (m.kv_parked())
+              return "the KV pool is at one context and its KV is parked to host, but the cards still lack the " + std::to_string(need >> 20) + " MiB the tower needs";
+            if (!m.kv_park_host())
+              return "the KV pool is at one context: its sequence's KV is kept and its free pages are given, but the cards still lack the " +
+                     std::to_string(need >> 20) + " MiB the tower needs and the KV could not be parked to host";
+            if (single) return {};  // free memory not measurable: the park gave the pool's whole memory back, trusted
+            continue;               // the pool's memory is back: re-check the free VRAM
+          }
           // The bytes first; a physical object goes back whole, so a shrink returns a little less than the pages it drops: each further
           // round asks for 64 MiB more.
           const int64_t take = (deficit + pb - 1) / pb + round * std::max<int64_t>(1, (64ll << 20) / pb);
@@ -206,6 +215,10 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
       std::string upload() override { return e_.m_.tower_upload(); }
       void release() override { e_.m_.tower_release(); }
       void take_back() override {
+        if (e_.m_.kv_parked()) {  // the room was made by parking the KV: copy it back (the tower's memory is free now)
+          e_.m_.kv_unpark_host();
+          return;
+        }
         if (!e_.kv_shared_ || !e_.m_.kv_resizable()) return;
         memory::KvResizeAsk ask;
         ask.kind = memory::KvResizeAsk::Kind::fit;

@@ -364,6 +364,13 @@ class StepModel {
   virtual KvResizeDone kv_resize_to(int64_t pages) { (void)pages; return {false, "the pool is fixed", 0, 0}; }
   virtual int kv_slot_high_pages(int slot) const { (void)slot; return 0; }
   virtual int64_t kv_committed_bytes() const { return 0; }
+  // The pool's physical memory parked to host RAM while a tenant takes the VRAM (the vision tower at a full pool, where the
+  // free-page shrink has nothing to give): kv_park_host copies the committed KV to a host buffer and gives the memory back; the
+  // page table and the pool's size are unchanged. kv_unpark_host maps it again and copies the KV back bit for bit. False / no-op
+  // when the pool is not extensible, not a full pool, or already parked; kv_parked: whether it is parked now.
+  virtual bool kv_park_host() { return false; }
+  virtual void kv_unpark_host() {}
+  virtual bool kv_parked() const { return false; }
   // The prefix cache. snap_capacity() > 0: the model keeps snapshots of a slot's sequence state (what
   // is not in its KV pages: the recurrent states, a drafter's rings) and a request may continue another's sequence:
   //   snap_save(slot): the slot's state at its position, right after a prefill call, into the store: an id, or -1 when

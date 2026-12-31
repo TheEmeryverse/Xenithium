@@ -1831,6 +1831,83 @@ int64_t Model::kv_pool_release(int pages) {
   return lo == INT64_MAX ? 0 : lo;
 }
 
+// The KV pool's committed bytes copied to pinned host RAM and the physical memory given back, so a tenant (the vision tower at
+// a full pool, core/tower_placement.hpp) can take the VRAM the pool holds. The page table (kvp_) and the pool's size are
+// unchanged: only the physical backing moves. kv_unpark_host maps it again and copies the KV back bit for bit. Only at a full
+// pool (the high water at the committed pages: no free page to give, nothing lent to lose); the host buffer is allocated on the
+// first park and freed on the unpark, so the host RAM is not held between vision requests. The text requests wait for the
+// encode while the KV is in host RAM (the engine blocks the prompt that asked; the tower runs between steps).
+bool Model::kv_park_host() {
+  if (!kv_extensible() || !kvp_.shared() || kv_parked_) return false;
+  const int pages = kv_committed_pages_;
+  if (pages <= 0 || kvp_.high_water() < pages) return false;  // not a full pool: the free-page shrink is the path, not this
+  if (lend_st_.on && lend_n_ > 0) return false;               // defensive: a full pool lends nothing; never park over a lent blob
+  quiesce_for_kv();
+  // the committed bytes of every array, contiguously per card (kv_unpark_host reads the same layout back)
+  std::array<size_t, kMaxCards> total{};
+  for (int c = 0; c < nc_; ++c)
+    for (const auto &v : kv_vmm_[static_cast<size_t>(c)]) total[static_cast<size_t>(c)] += static_cast<size_t>(pages) * v.per_page;
+  try {
+    for (int c = 0; c < nc_; ++c) {
+      auto &buf = kv_park_buf_[static_cast<size_t>(c)];
+      if (buf.empty()) buf.push_back(static_cast<uint8_t *>(fab_.alloc_host(std::max<size_t>(total[static_cast<size_t>(c)], 64))));
+      size_t off = 0;
+      for (auto &v : kv_vmm_[static_cast<size_t>(c)]) {
+        const size_t bytes = static_cast<size_t>(pages) * v.per_page;
+        fab_.compute(static_cast<size_t>(c)).memcpy(buf.back() + off, v.region->base(), bytes);
+        off += bytes;
+      }
+    }
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "qwen38: KV park to host failed: %s; the pool stays committed\n", e.what());
+    return false;
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  kv_pool_release(0);  // the physical memory back (whole chunks; the tree step area above the pool is untouched)
+  kv_parked_pages_ = pages;
+  kv_parked_ = true;
+  if (opt_.kv_commit_debug)
+    std::fprintf(stderr, "qwen38: KV parked to host: %d pages, the pool's physical memory given back for the vision tower\n", pages);
+  return true;
+}
+
+void Model::kv_unpark_host() {
+  if (!kv_parked_) return;
+  const int pages = kv_parked_pages_;
+  quiesce_for_kv();
+  // map the memory again (no zero: the copy below restores every byte), then the KV back bit for bit
+  try {
+    for (int c = 0; c < nc_; ++c)
+      for (auto &v : kv_vmm_[static_cast<size_t>(c)]) v.region->commit(0, static_cast<size_t>(pages) * v.per_page);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "qwen38: KV unpark remap of %d pages failed: %s; the KV stays parked in host RAM\n", pages, e.what());
+    return;
+  }
+  for (int c = 0; c < nc_; ++c) {
+    auto &buf = kv_park_buf_[static_cast<size_t>(c)];
+    size_t off = 0;
+    for (auto &v : kv_vmm_[static_cast<size_t>(c)]) {
+      const size_t bytes = static_cast<size_t>(pages) * v.per_page;
+      fab_.compute(static_cast<size_t>(c)).memcpy(v.region->base(), buf.empty() ? nullptr : buf.back() + off, bytes);
+      off += bytes;
+    }
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  // the books: the committed pages are mapped and written again (the copy restored them), the hold measured afresh
+  for (int c = 0; c < nc_; ++c)
+    for (auto &v : kv_vmm_[static_cast<size_t>(c)]) v.zeroed = static_cast<size_t>(pages) * v.per_page;
+  for (int c = 0; c < nc_; ++c)
+    if (!kv_park_buf_[static_cast<size_t>(c)].empty()) {
+      fab_.release(kv_park_buf_[static_cast<size_t>(c)].back());
+      kv_park_buf_[static_cast<size_t>(c)].clear();
+    }
+  kv_parked_ = false;
+  kv_parked_pages_ = 0;
+  kv_hold_update();
+  if (opt_.kv_commit_debug)
+    std::fprintf(stderr, "qwen38: KV unparked: %d pages mapped and restored from host, the tower's room back to the pool\n", pages);
+}
+
 // Grow or shrink the extensible pool to `pages` while serving (between steps; the engine has no step in flight). With KV
 // lending on, every lent expert goes back to its host copy first (the lent blobs sit in the pool's top, which moves) and the
 // lend layout is cut again for the new top after. A refusal leaves the pool as it was.

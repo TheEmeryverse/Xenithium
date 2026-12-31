@@ -270,6 +270,61 @@ void test_vmm_release() {
   expect(t.release(2 * kMiB, 16 * kMiB) == 0 && t.release(0, 16 * kMiB) == 16 * kMiB && t.committed_bytes() == 0, "release: without a chunk size the whole run goes or nothing does");
 }
 
+// The KV park to host (Model::kv_park_host / kv_unpark_host) over the real pieces: several VmmRegions -- the pool's arrays,
+// different per-page bytes each -- copied to ONE contiguous host buffer (the pinned copy), the physical memory given back, then
+// remapped and the KV restored bit for bit. The "device" memory is HostVmm's, so the copy is a host memcpy: what is tested is
+// the layout (the arrays' committed bytes in order), the release, the remap and the restore -- not the PCIe transfer. This is
+// the full-pool path the vision tower takes when the free-page shrink has nothing to give (core/tower_placement.hpp).
+void test_kv_park_host() {
+  constexpr size_t G = 2 * kMiB;
+  const std::vector<size_t> pp = {64 * 1024, 32 * 1024, 16 * 1024};  // three arrays, different per-page bytes
+  const int pages = 32;
+  auto be = std::make_shared<rt::HostVmm>(G, 64 * kMiB);
+  std::vector<std::unique_ptr<rt::VmmRegion>> reg;
+  for (size_t p : pp) {
+    reg.push_back(std::make_unique<rt::VmmRegion>(be, static_cast<size_t>(pages) * p, 8 * kMiB));
+    reg.back()->commit(0, static_cast<size_t>(pages) * p);
+  }
+  // known bytes in every array (the "KV" a sequence holds)
+  std::vector<std::vector<uint8_t>> want;
+  for (size_t i = 0; i < reg.size(); ++i) {
+    const size_t bytes = static_cast<size_t>(pages) * pp[i];
+    std::vector<uint8_t> v(bytes);
+    for (size_t b = 0; b < bytes; ++b) v[b] = static_cast<uint8_t>((b * 31 + i * 7 + 3) & 0xff);
+    std::memcpy(reg[i]->base(), v.data(), bytes);
+    want.push_back(std::move(v));
+  }
+  // park: the arrays' committed bytes, contiguously in order, to one host buffer; then the memory back
+  size_t total = 0;
+  for (size_t i = 0; i < reg.size(); ++i) total += want[i].size();
+  std::vector<uint8_t> host(total);
+  size_t off = 0;
+  for (size_t i = 0; i < reg.size(); ++i) {
+    std::memcpy(host.data() + off, reg[i]->base(), want[i].size());
+    off += want[i].size();
+  }
+  for (size_t i = 0; i < reg.size(); ++i) reg[i]->release(0, reg[i]->reserved_bytes());  // the whole reservation, as kv_pool_release(0)
+  bool given_back = true;
+  for (size_t i = 0; i < reg.size(); ++i)
+    if (reg[i]->committed_bytes() != 0) given_back = false;
+  expect(given_back, "park: every array's physical memory is given back (the tower's room)");
+  // remap and restore
+  for (size_t i = 0; i < reg.size(); ++i) reg[i]->commit(0, static_cast<size_t>(pages) * pp[i]);
+  off = 0;
+  for (size_t i = 0; i < reg.size(); ++i) {
+    std::memcpy(reg[i]->base(), host.data() + off, want[i].size());
+    off += want[i].size();
+  }
+  bool restore_ok = true;
+  for (size_t i = 0; i < reg.size(); ++i)
+    if (std::memcmp(reg[i]->base(), want[i].data(), want[i].size()) != 0) restore_ok = false;
+  expect(restore_ok, "unpark: every array's KV is restored bit for bit");
+  bool back = true;
+  for (size_t i = 0; i < reg.size(); ++i)
+    if (reg[i]->committed_bytes() == 0) back = false;
+  expect(back, "unpark: the physical memory is mapped again");
+}
+
 // The pool of one lend buffer the way Model::kv_resize_to treats it: lent experts back, the pool changes, the layout cut again
 // for the new top and filled. Checked on the numbers the model uses: slots wholly above the limit, the limit above the held pages.
 void test_lend_relayout() {
@@ -830,6 +885,7 @@ int main() {
   test_regrow();
   test_kv_pages_shrink();
   test_vmm_release();
+  test_kv_park_host();
   test_lend_relayout();
   test_pool_protocol();
   test_shrink_fit_cycles();

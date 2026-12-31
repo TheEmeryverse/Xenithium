@@ -639,6 +639,15 @@ class Model {
   int64_t vram_free_bytes();
   int64_t kv_page_bytes_of(int c) const { return static_cast<int64_t>(kv_page_bytes(c)); }
   KvResizeOutcome kv_resize_to(int pages);
+  // The KV pool's physical memory parked to pinned host RAM while a tenant takes the VRAM (the vision tower at a full pool,
+  // core/tower_placement.hpp). kv_park_host: the committed KV bytes copied to a host buffer (one per card), then the physical
+  // memory given back (the tree step area above the pool is untouched); the page table (kvp_) and the pool's size are unchanged.
+  // kv_unpark_host: the memory mapped again and the KV copied back bit for bit, the host buffer freed. Only at a full pool (the
+  // high water at the committed pages: no free page, nothing lent to lose); false / no-op when the pool is not extensible, not
+  // full, or already parked. The text requests wait for the encode while the KV is in host RAM (the engine blocks the prompt).
+  bool kv_park_host();
+  void kv_unpark_host();
+  bool kv_parked() const { return kv_parked_; }
   int kv_slot_high_pages(int slot) const { return kvp_.slot_high(slot); }
   int64_t kv_committed_bytes() const;
   // The VRAM per card an auto pool (ModelOptions::kv_pool_fill) leaves free besides the reserve and the routed experts'
@@ -1319,6 +1328,12 @@ class Model {
   std::array<std::vector<KvVm>, kMaxCards> kv_vmm_;
   std::array<std::shared_ptr<rt::VmmBackend>, kMaxCards> kv_vmm_be_;
   int kv_committed_pages_ = 0;
+  // The KV pool parked to host (kv_park_host): one pinned host buffer per card holding the committed KV bytes (the arrays'
+  // committed bytes, contiguously, in kv_vmm_ order), the pages parked, and whether it is parked. The buffer is allocated on the
+  // first park and freed on the unpark (the park is rare; the host RAM is not held between vision requests).
+  std::array<std::vector<uint8_t *>, kMaxCards> kv_park_buf_;
+  int kv_parked_pages_ = 0;
+  bool kv_parked_ = false;
   int kv_peak_pages_ = 0;  // the largest pool held so far: a grow back to it keeps only the graphs' room free (kv_resize_state)
   // The memory a shrink gave back, per card, MiB: what the pool gave back (hold) and what the card had free without it (base,
   // free less hold when the pool moved). A first-use graph recording counts the card's free memory less what is still held, so

@@ -222,6 +222,10 @@ class StepModelAdapter final : public core::StepModel {
   int64_t vram_free_bytes() override { return m_.vram_free_bytes(); }
   int64_t kv_page_bytes() const override { return m_.kv_extensible() ? m_.kv_page_bytes_of(0) : 0; }
   int64_t kv_committed_bytes() const override { return m_.kv_committed_bytes(); }
+  // The KV pool's physical memory parked to host RAM for the vision tower at a full pool (Model::kv_park_host / kv_unpark_host)
+  bool kv_park_host() override { return m_.kv_park_host(); }
+  void kv_unpark_host() override { m_.kv_unpark_host(); }
+  bool kv_parked() const override { return m_.kv_parked(); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
     const int p = m_.snap_prepin(1);
     return p ? p : m_.lend_idle(budget);
