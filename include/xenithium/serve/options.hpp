@@ -36,6 +36,10 @@ struct Options {
   int slots = 4;
   int64_t context = 262144;  // the max context: one request's most tokens (max_model_len); YaRN past the trained positions
   int64_t kv_pool_tokens = -1;  // -1 = auto, N = a pool of N tokens shared by the slots (the server refuses 0)
+  // --gpu-memory-utilization: the fraction (0, 1] of each card the server may occupy (vLLM's flag; one single-model server
+  // takes the whole card, the engine managing the headroom with --reserve). The auto KV pool is what that ceiling leaves
+  // after the weights, experts, warm-up and graph capture; a pool size given as a number ignores it.
+  double gpu_memory_utilization = 1.0;
   std::string kv = "int8";  // int8 | bf16 | int8-v4
   // qwen38 int8-v4: V centred on per-layer, per-kv-head means taken from a fixed prompt at start (XEN_KV_V4_CENTRE);
   // another KV has nothing to centre and ignores it
@@ -229,6 +233,7 @@ struct Options {
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
   std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback callers only
+  bool enable_runtime_control = false;  // --enable-runtime-control: GET /runtime_control, POST /runtime_control/kv.resize | kv.fit | tower.* (admins)
   bool loopback_admin = true;  // a program of this machine is an admin without the token; false = the token only (a proxy here)
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none

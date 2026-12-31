@@ -51,6 +51,7 @@
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
+#include "xenithium/memory/kv_resize.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/model/kv_lend.hpp"
@@ -58,6 +59,7 @@
 #include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/vmm.hpp"
 
 namespace xenithium::kernels {
 struct QuadOwnerSum;
@@ -405,6 +407,11 @@ struct ModelOptions {
   // up to slots x context, down to one context (memory::pool_after_experts). Experts come first: a pool GiB is ~800
   // experts read over PCIe, so a model whose experts do not all fit gets exactly kv_pool_tokens.
   bool kv_pool_fill = false;
+  // --gpu-memory-utilization: the fraction (0, 1] of each card the server may occupy (vLLM's flag; one single-model server
+  // takes the whole card, the engine managing the headroom with --reserve). The auto KV pool is what that ceiling leaves
+  // after the weights, experts, warm-up and graph capture; a pool size given as a number ignores it.
+  double gpu_memory_utilization = 1.0;
+  bool kv_commit_debug = false;  // log each card's free VRAM after the commit's mapping and again after its pages were written
   // KV lending: the pool's pages no sequence holds keep cold experts in VRAM (model/kv_lend.hpp). Pages >= the lend
   // limit are not handed to KV; the limit starts at kv_lend_keep tokens, rises (evicting the lowest-ranked lent
   // experts: back to their host copies, no copy) when a reservation needs pages past it (to the need + kv_lend_keep),
@@ -606,6 +613,34 @@ class Model {
   int64_t kv_used_tokens() const { return kvp_.used_tokens(); }
   int64_t kv_held_tokens(int slot) const { return static_cast<int64_t>(kvp_.held_pages(slot)) * model::KvPages::kPageTokens; }
   size_t kv_bytes(int c) const { return kv_bytes_[c]; }  // the QSA + drafter KV pool on card c
+  // The extensible pool (ModelOptions::kv_pool_fill): after the warm-up and the graph capture, commits the pages the
+  // cards' free memory holds under the utilization ceiling, less reserve_gib (and extra_gib: first-use memory a run
+  // without a warm-up has not taken yet). Recorded graphs keep their addresses. Returns the pool in tokens (unchanged
+  // when the pool is not extensible or nothing more fits). With KV lending on the lent experts go back first and are lent again
+  // from the new top (kv_resize_to): lending never holds the pool at its first size. Not while a request holds pages.
+  bool kv_extensible() const { return !kv_vmm_[0].empty(); }
+  int64_t kv_commit_after_capture(double extra_gib = 0);
+  // what the last commit measured (the boot line): the tightest card's free VRAM before it, GiB; pool GiB per card
+  double kv_commit_free_gib() const { return kv_commit_free_gib_; }
+  // Runtime resize of the extensible pool (memory/kv_resize.hpp; the engine calls it between steps through StepModel).
+  // kv_resize_state: pool, high water (the pages up from there are free), least (one context), most (every slot's whole
+  // context) and what the cards hold now under the utilization ceiling and the reserve (measured: sysman). kv_resize_to(pages):
+  // grow (commit the pages on every card, then the page pool) or shrink (the page pool, then the physical memory of whole
+  // chunks above it goes back); with KV lending on, every lent expert returns to its host copy first and the lend layout is
+  // cut again for the new top. A refusal leaves the pool as it was. kv_committed_bytes: the physical KV memory per card (the
+  // tightest) from the books (no device call).
+  struct KvResizeOutcome {
+    bool ok = false;
+    std::string reason;
+    int64_t released_bytes = 0, committed_bytes = 0;
+  };
+  memory::KvResizeState kv_resize_state();
+  // The tightest card's free VRAM now (sysman), -1 when it cannot be read (the vision tower's room: core::TowerPlacement).
+  int64_t vram_free_bytes();
+  int64_t kv_page_bytes_of(int c) const { return static_cast<int64_t>(kv_page_bytes(c)); }
+  KvResizeOutcome kv_resize_to(int pages);
+  int kv_slot_high_pages(int slot) const { return kvp_.slot_high(slot); }
+  int64_t kv_committed_bytes() const;
   // The VRAM per card an auto pool (ModelOptions::kv_pool_fill) leaves free besides the reserve and the routed experts'
   // blob bytes, at a max context of `context` tokens: kPoolFillSlackGiB for what the experts' allocations take beyond
   // their blobs (per-layer regions, tables, alignment), so the fill never leaves a few cold; and the step graphs the
@@ -1157,7 +1192,7 @@ class Model {
   int graph_room(bool all = false);
   int graphs_alive() const;  // step + MTP layer graphs held
   int graph_keep_ = -1;      // the population held below the room; < 0: the room has not run out yet
-  double vram_free_mib() const;  // the tighter card (sysman); < 0 unknown
+  double vram_free_mib() const;  // the tighter card (sysman), less what a shrink gave back and is still free (kv_hold_mib_); < 0 unknown
   const l0::Loader *loader_ = nullptr;
   uint64_t graph_tick_ = 0;
   int64_t graphs_evicted_ = 0;
@@ -1269,17 +1304,55 @@ class Model {
   // sizes it; vram_free = free VRAM per card, empty = unknown; expert_bytes = every routed expert blob of each card).
   // kv_pool_alloc: sized pages, table uploaded.
   [[nodiscard]] size_t kv_page_bytes(int c) const;
-  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, std::span<const double> expert_bytes) const;
+  // `extensible`: the load commits only the pool's floor (kv_commit_after_capture grows it), so the pages are
+  // memory::extensible_load_pages, never past the least.
+  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, std::span<const double> expert_bytes,
+                                                  bool extensible = false) const;
+  int64_t kv_graph_keep_bytes(double extra_gib) const;
   void kv_pool_alloc(int pool_pages);
+  // The extensible pool's arrays: one virtual reservation each (rt::VmmRegion), `per_page` bytes a pool page, the tree
+  // step area after the largest pool; committed by kv_pool_commit(pages) for every region of every card.
+  struct KvVm {
+    std::unique_ptr<rt::VmmRegion> region;
+    size_t per_page = 0, area_off = 0, area_bytes = 0, zeroed = 0;
+  };
+  std::array<std::vector<KvVm>, kMaxCards> kv_vmm_;
+  std::array<std::shared_ptr<rt::VmmBackend>, kMaxCards> kv_vmm_be_;
+  int kv_committed_pages_ = 0;
+  int kv_peak_pages_ = 0;  // the largest pool held so far: a grow back to it keeps only the graphs' room free (kv_resize_state)
+  // The memory a shrink gave back, per card, MiB: what the pool gave back (hold) and what the card had free without it (base,
+  // free less hold when the pool moved). A first-use graph recording counts the card's free memory less what is still held, so
+  // recordings do not fill the pool's way back (memory::kv_graph_free). 0 hold: nothing given back.
+  double kv_hold_mib_[kMaxCards] = {}, kv_hold_base_mib_[kMaxCards] = {};
+  void kv_hold_update();
+  // The pool's books at its largest, per card: the physical bytes mapped then (what a shrink gave back is measured against it,
+  // not against pages x page bytes) and the card's free memory when the pool stood there (a grow back to it keeps no more free).
+  int64_t kv_peak_phys_[kMaxCards] = {}, kv_peak_left_[kMaxCards] = {};
+  bool kv_peak_left_known_ = false;
+  void kv_note_peak(bool left);
+  int64_t kv_commit_cost(int c, int pages) const;  // the bytes mapping `pages` on card c would take (granules of every array)
+  double kv_commit_free_gib_ = 0;
+  // the pool's pages [kv_committed_pages_, pages) mapped on every card, then zeroed (waits); false: a card could not map
+  // them (the committed pages stay as they were; mapped ones beyond are unused)
+  bool kv_pool_commit(int pages);
+  // the physical memory above `pages` goes back (whole chunks; the device work on it is done), and what a later grow maps again
+  // is zeroed afresh: returns the bytes given back on the tightest card
+  int64_t kv_pool_release(int pages);
+  int64_t kv_phys_bytes(int c) const;  // the pool's mapped bytes on card c, from the regions' books
+  void quiesce_for_kv();  // every queue that may touch the pool or a lent blob has finished
+  void kv_zero_to(int c, KvVm &v, size_t pool_end_bytes);  // the region's pool bytes up to a granule past pool_end_bytes, zeroed (async)
   // KV lending (model.cpp). lend_cand_[k] = (layer, blob index) lent in slot k of lend_ (k < lend_n_); tab_host_ /
   // cold_host_ mirror each card's blob table and cold flags.
   void lend_setup(const ModelOptions &opt, const std::vector<double> *rank);
   bool lend_raise(int short_pages);      // evict until short_pages more pages fit below the limit; false: cannot
   void lend_upload();                    // the mirrors to both cards (compute queues, waits)
+  void lend_evict_from(int keep);        // lent slots [keep, lend_n_) back to their host copies (drains the queues; no limit change)
+  void lend_relayout(int pool_pages);    // the lend layout cut again for a pool of pool_pages (every expert is back first), then filled
   void lend_copy(int from, int to);      // H2D of slots [from, to) + their mirror entries (no upload)
   model::KvLend lend_;
   std::vector<std::pair<int, int>> lend_cand_;
   std::vector<uint8_t *> lend_buf_[kMaxCards];
+  std::vector<size_t> lend_pb_;  // the pool's buffers' page bytes, as lend_ was cut from them
   std::vector<const uint8_t *> tab_host_[kMaxCards];
   std::vector<uint8_t> cold_host_[kMaxCards], cold_orig_[kMaxCards];
   int lend_n_ = 0, lend_keep_pages_ = 0, lend_refill_run_ = 0;

@@ -228,6 +228,9 @@ struct Config {
   // DNS name: local_caller.hpp) while loopback_admin holds. admin_token empty = loopback callers only. The API keys
   // file (XEN_API_KEYS_FILE; empty = no keys: every request is served as before).
   std::string admin_token;
+  // vLLM's runtime control (--enable-runtime-control): GET /runtime_control and POST /runtime_control/kv.resize | kv.fit | tower.*, for admins.
+  // Off: the routes are 404 (nothing about the pool can be changed from outside).
+  bool enable_runtime_control = false;
   bool loopback_admin = true;  // XEN_LOOPBACK_ADMIN: false = only the admin token makes an admin (a proxy on this machine)
   std::string api_keys_file;
   // What the start planned (/xenithium/v1/config): the memory plan by card (memory::by_card_json of the plan computed

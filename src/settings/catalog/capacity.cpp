@@ -25,6 +25,7 @@ constexpr Choice kKvSplitChoices[] = {{"heads", "by head (both cards of a head h
     {"tokens", "by token (a quarter of the KV per card)"}};
 constexpr Choice kHotNames[] = {{"", "auto (as many as fit)"}, {"0", "auto (as many as fit)"}};
 constexpr Choice kReserveChoices[] = {{"0.25"}, {"0.5"}, {"1"}, {"2"}};
+constexpr Choice kGpuMemoryUtilizationChoices[] = {{"1"}, {"0.95"}, {"0.9"}};
 constexpr std::string_view kHotRankWords[] = {"auto"};
 constexpr Choice kHotRankNames[] = {{"auto", "auto (recorded for this model)"}, {"", "none (default placement, not recorded)"}};
 constexpr Choice kMoeCpuChoices[] = {{"off", "off (cold experts on the cards)"}, {"auto", "auto (AVX-512 BF16, else AVX2)"},
@@ -143,21 +144,55 @@ constexpr Setting kEntries[] = {
      .brief = "The size of the KV pool: one block of KV memory shared by all slots, so a long conversation can use the room the others leave free.\n"
          "\n"
          "`auto`  sized for the model (below)\n"
-         "`a number`  that many tokens, at least one max context\n"
+         "`a number`  that many tokens, at least one max context; nothing is measured and `--gpu-memory-utilization` does not apply\n"
          "\n"
          "What auto gives:\n"
-         "- qwen35 / llama / flint: all the VRAM left after loading, at most slots x max context\n"
-         "- qwen38, every expert in VRAM (TP4): all the VRAM left after loading, at most slots x max context\n"
-         "- qwen38, every expert in VRAM beside min(slots, 4) contexts: the VRAM left after loading and the step graphs' room, at least one "
-         "max context (fewer than min(slots, 4) contexts when that room would not fit beside them)\n"
-         "- qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at "
-         "least one max context\n"
+         "- llama / flint: all the VRAM left after loading, at most slots x max context\n"
+         "- qwen35 and qwen38 (every TP): measured after the load, the warm-up and the graph capture: the memory under "
+         "`--gpu-memory-utilization` that the server does not use, less `--reserve`, at most slots x max context\n"
+         "- qwen38 with every expert in VRAM beside min(slots, 4) contexts, but not the step graphs' and the drafter's warm-up room: the pool "
+         "starts under that least (at least one max context) so the graphs and the warm-up find their room free, and is committed up from there "
+         "after the graph capture\n"
+         "- qwen38 with some experts cold (TP1 / TP2): the same, after the routed experts that fit have taken their place (the drafter's warm-up "
+         "room comes out of the hot experts); KV lending "
+         "(`--kv-lend`) lends the pool's idle pages to cold experts and gives them back when the KV needs them, so it never holds the pool smaller\n"
          "\n"
          "nemochonk has no pool: it allocates max context x slots at load and does not use this setting.\n"
          "\n"
          "Gives (a larger number): + room for long conversations running side by side.\n"
          "Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.\n"
          "Note: when the pool runs out, the newest stream pauses and recomputes later. Nothing is lost."},
+    {.key = "XEN_GPU_MEMORY_UTILIZATION", .flag = "--gpu-memory-utilization", .label = "GPU memory utilization", .group = Group::capacity,
+     .kind = Kind::real, .bounds = {.lo = 0, .hi = 1, .lo_open = true, .choices = kGpuMemoryUtilizationChoices}, .bind = bind<&serve::Options::gpu_memory_utilization>(),
+     .unit = "of each card", .value_hint = "F", .moves_memory = true,
+     .brief = "The fraction of each card's memory the server may occupy, as in vLLM. With `--kv-pool-tokens auto` the KV pool takes what is left of "
+         "it after the weights, the experts, the warm-up and the graph capture, measured on the cards then, and keeps `--reserve` free.\n"
+         "\n"
+         "`1`  every card's memory less the reserve: the server manages its own headroom\n"
+         "`0.9`  a tenth of each card stays for other programs\n"
+         "\n"
+         "Gives (a larger value): + KV pool: room for more and longer conversations.\n"
+         "Takes (a larger value): - memory for other programs on the cards.\n"
+         "Needs: qwen35 and qwen38 (`--kv-pool-tokens auto`). A pool size given as a number ignores it.\n"
+         "Note: the pool's address range is reserved at load and its memory is committed once the graphs are captured, so recorded graphs keep valid "
+         "addresses."},
+    {.key = "XEN_KV_COMMIT_DEBUG", .label = "KV commit memory log", .group = Group::capacity, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "qwen38 with `--kv-pool-tokens auto`: log the tightest card's free memory after the KV pool's memory is mapped and again after every "
+         "committed page was written once (the driver counts memory as used only when it is written). Off by default; `1` turns it on."},
+    {.key = "XEN_ENABLE_RUNTIME_CONTROL", .flag = "--enable-runtime-control", .label = "Runtime control of the KV pool", .group = Group::capacity,
+     .kind = Kind::toggle, .bind = bind<&serve::Options::enable_runtime_control>(), .presence_flag = true, .value_hint = "0|1", .moves_memory = true,
+     .brief = "Switches on vLLM's runtime control routes, for admins (a loopback peer, or the admin token): `GET /runtime_control` reads the KV pool "
+         "(blocks, held, parked, free, the physical memory it holds), `POST /runtime_control/kv.resize` with `{\"blocks\": N}` grows or shrinks it "
+         "while serving, `POST /runtime_control/kv.fit` grows it to everything the cards hold now.\n"
+         "\n"
+         "A shrink gives back only blocks that are free: a block a running request, a parked prefix-cache sequence or a save in flight holds keeps "
+         "the pool above it. `\"evict_parked\": true` first drops the parked sequences that hold blocks above the target; `\"partial\": true` goes "
+         "as far as the held blocks allow instead of refusing. A running request is never preempted. A grow is limited by the cards' memory under "
+         "`--gpu-memory-utilization` and `--reserve`.\n"
+         "\n"
+         "Needs: qwen38 with `--kv-pool-tokens auto` (an extensible pool); a pool given as a number is fixed.\n"
+         "Note: off by default: without it the routes answer 404."},
     {.key = "XEN_KV", .flag = "--kv", .label = "KV cache dtype", .group = Group::capacity, .kind = Kind::choice, .bounds = {.choices = kKvChoices},
      .bind = bind<&serve::Options::kv>(), .value_hint = "int8|bf16|int8-v4", .output = Output::numerics, .moves_memory = true,
      .brief = "Precision of the KV cache. It decides how many tokens fit in the pool.\n"
