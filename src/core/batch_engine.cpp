@@ -179,15 +179,21 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
           if (pb <= 0) return "the KV page size is not known: the pool cannot be shrunk by bytes";
           const memory::KvResizeState ks = m.kv_resize_state();
           const int64_t pool = m.kv_pool_tokens() / page_tokens;
-          if (pool <= ks.least) return "the KV pool is at one context (" + std::to_string(ks.least) + " blocks): it has nothing more to give";
+          // At one context (a single slot's whole pool) the pool is not stuck: the pages above the resident sequence's high water
+          // are free, and the sequence's own KV is kept (save, don't drop) by flooring the shrink at the high water and evicting nothing.
+          const bool at_least = pool <= ks.least;
+          if (at_least && ks.high_water >= pool)
+            return "the KV pool is at one context: its sequence's KV is kept and its free pages are given, but the cards still lack the " +
+                   std::to_string(need >> 20) + " MiB the tower needs";
           // The bytes first; a physical object goes back whole, so a shrink returns a little less than the pages it drops: each further
           // round asks for 64 MiB more.
           const int64_t take = (deficit + pb - 1) / pb + round * std::max<int64_t>(1, (64ll << 20) / pb);
           memory::KvResizeAsk ask;
           ask.kind = memory::KvResizeAsk::Kind::blocks;
-          ask.blocks = std::max<int64_t>(pool - take, ks.least);
+          ask.blocks = at_least ? pool - take : std::max<int64_t>(pool - take, ks.least);
           ask.partial = true;
-          ask.evict_parked = true;
+          ask.swap = at_least;          // one context: floor the shrink at the resident sequence's high water, not a whole context
+          ask.evict_parked = !at_least;  // one context: the resident KV is not a cache to drop, so nothing is evicted for the shrink
           const memory::KvResizeResult r = e_.kv_resize_now(ask);
           if (!r.ok && r.blocks_after >= r.blocks_before) return "the KV pool could not give the room: " + r.reason;
           if (single) return {};

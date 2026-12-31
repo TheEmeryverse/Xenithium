@@ -12,7 +12,8 @@
 //      A grow back to a size the pool already ran at (`regrow`: the largest pool it held, as far as the memory it gave back is
 //      still free) is not held to the keep-free floor: the pool held those pages at boot with whatever the cards then left, and
 //      the floor guards growth past that.
-//   4. the pool never goes below one context (`least`) nor above slots x context (`most`).
+//   4. the pool never goes below one context (`least`) nor above slots x context (`most`) -- except a `swap` shrink (a tenant that
+//      needs the room, e.g. a vision tower at one context), which floors at the held pages' high water and keeps the resident KV.
 // plan_kv_resize decides what to do from the numbers; the model does it (commit / release of the physical pages, the page
 // pool, the lend layout) and the engine reports the result.
 #pragma once
@@ -29,6 +30,8 @@ struct KvResizeAsk {
   int64_t blocks = 0;        // Kind::blocks: the pool wanted, in 64-token blocks (pages)
   bool partial = false;      // go as far as the held pages / the cards' memory allow instead of refusing
   bool evict_parked = false; // shrink: first drop the parked prefix-cache sequences that hold pages above the target
+  bool swap = false;         // shrink for a tenant that needs the room (a vision tower at one context): the floor is the held
+                             // pages' high water, not one context, and the engine keeps the resident sequence's KV (save, don't drop)
 };
 
 struct KvResizeState {
@@ -73,7 +76,7 @@ inline KvResizePlan plan_kv_resize(const KvResizeState &s, const KvResizeAsk &a)
   const int64_t reach = std::max(s.fit, s.regrow);  // what a grow may take: the fit, or the way back to a size held before
   int64_t want = a.kind == KvResizeAsk::Kind::fit ? std::max(s.pool, std::min(reach, most)) : a.blocks;
   if (a.kind == KvResizeAsk::Kind::blocks) {
-    if (want < least)
+    if (want < least && !a.swap)
       return refuse("below one context: the pool holds at least " + std::to_string(least) + " blocks, " + std::to_string(want) + " asked");
     if (want > most) {
       want = most;
@@ -100,7 +103,7 @@ inline KvResizePlan plan_kv_resize(const KvResizeState &s, const KvResizeAsk &a)
   }
   // a shrink: only free pages go
   if (s.high_water > want) {
-    const int64_t floor = std::max(s.high_water, least);
+    const int64_t floor = a.swap ? s.high_water : std::max(s.high_water, least);
     if (!a.partial || floor >= s.pool)
       return refuse("pages up to block " + std::to_string(s.high_water) + " are held (running requests, parked sequences or saves in flight): " +
                     std::to_string(want) + " blocks asked");

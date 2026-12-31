@@ -157,6 +157,40 @@ void test_plan() {
   expect(p.verdict == V::grow && p.pages == 32768, "plan: fit stops at the slots' whole contexts");
 }
 
+// The tower's room at one context (a single slot's whole pool): a `swap` shrink floors at the resident sequence's high water, not
+// at one context, and keeps its KV -- the pages above the high water are free to return. Without `swap`, below one context is still
+// refused (the old behaviour). The dynamic-vision one-context fix.
+void test_plan_swap() {
+  using V = mem::KvResizeVerdict;
+  // one slot: pool = one context = least = most = 8192 blocks; a resident sequence holds `high` of them
+  auto one_slot = [](int64_t high) {
+    mem::KvResizeState s;
+    s.pool = 8192, s.high_water = high, s.least = 8192, s.most = 8192, s.fit = 8192;
+    return s;
+  };
+  auto swap_ask = [](int64_t blocks) {
+    mem::KvResizeAsk a;
+    a.blocks = blocks, a.partial = true, a.swap = true;  // evict_parked left false: the resident KV is not dropped for the shrink
+    return a;
+  };
+  mem::KvResizeAsk noswap;
+  noswap.blocks = 4617, noswap.partial = true;  // swap left false
+  auto p = mem::plan_kv_resize(one_slot(4651), noswap);
+  expect(p.verdict == V::refused && p.reason.find("one context") != std::string::npos,
+         "swap plan: without the swap flag a shrink below one context is still refused (" + p.reason + ")");
+  // a long resident sequence (high water 4651) caps the shrink at the high water: the KV is kept, only the free pages above go
+  p = mem::plan_kv_resize(one_slot(4651), swap_ask(4617));
+  expect(p.verdict == V::shrink && p.pages == 4651 && p.partial,
+         "swap plan: a shrink below the high water is floored at it, the resident KV kept (" + std::to_string(p.pages) + " blocks)");
+  // a short resident sequence (high water 1563): the shrink goes the whole way to the ask, the KV untouched
+  p = mem::plan_kv_resize(one_slot(1563), swap_ask(4617));
+  expect(p.verdict == V::shrink && p.pages == 4617 && !p.partial,
+         "swap plan: with free pages above the KV the shrink goes the whole way, the KV untouched");
+  // the sequence holds the pool whole (high water 8192): nothing free, refused, the KV kept
+  p = mem::plan_kv_resize(one_slot(8192), swap_ask(4617));
+  expect(p.verdict == V::refused && p.pages == 8192, "swap plan: a sequence holding the pool whole leaves nothing free; refused, the KV kept");
+}
+
 // ---- the pieces -----------------------------------------------------------------------------------------------------------
 
 // The way back to a size the pool held (X-KV): not held to the keep-free floor, only to the memory and the graphs' room.
@@ -792,6 +826,7 @@ int main() {
   test_sizing_tp2_qfn();
   test_grow_keeps_graph_room();
   test_plan();
+  test_plan_swap();
   test_regrow();
   test_kv_pages_shrink();
   test_vmm_release();
