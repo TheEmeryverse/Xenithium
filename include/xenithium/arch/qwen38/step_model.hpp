@@ -205,6 +205,23 @@ class StepModelAdapter final : public core::StepModel {
   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
   bool kv_reserve(int slot, int64_t tokens) override { return m_.kv_reserve(slot, tokens); }
   void kv_release(int slot) override { m_.kv_release(slot); }
+  // Runtime resize of an extensible pool (Model::kv_resize_to; core/batch_engine.hpp)
+  bool kv_resizable() const override { return m_.kv_shared() && m_.kv_extensible(); }
+  memory::KvResizeState kv_resize_state() override { return m_.kv_resize_state(); }
+  KvResizeDone kv_resize_to(int64_t pages) override {
+    const Model::KvResizeOutcome o = m_.kv_resize_to(static_cast<int>(pages));
+    return {o.ok, o.reason, o.released_bytes, o.committed_bytes};
+  }
+  int kv_slot_high_pages(int slot) const override { return m_.kv_slot_high_pages(slot); }
+  // The vision tower's placement (--vision-tower dynamic: VisionStore holds the pinned host copy; core/tower_placement.hpp)
+  TowerFacts tower_facts() const override;
+  bool tower_busy() const override;
+  bool prefill_inputs_need_tower(const int32_t *tokens, int n) override;
+  std::string tower_upload() override;
+  void tower_release() override;
+  int64_t vram_free_bytes() override { return m_.vram_free_bytes(); }
+  int64_t kv_page_bytes() const override { return m_.kv_extensible() ? m_.kv_page_bytes_of(0) : 0; }
+  int64_t kv_committed_bytes() const override { return m_.kv_committed_bytes(); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
     const int p = m_.snap_prepin(1);
     return p ? p : m_.lend_idle(budget);

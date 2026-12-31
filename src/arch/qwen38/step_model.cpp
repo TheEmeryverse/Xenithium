@@ -84,6 +84,21 @@ void StepModelAdapter::prefill_inputs_abort() {
   if (m_.vision()) m_.vision()->encode_drop();
 }
 
+StepModelAdapter::TowerFacts StepModelAdapter::tower_facts() const {
+  const VisionStore *v = m_.vision();
+  return v && v->tower_dynamic() ? TowerFacts{true, v->tower_resident(), v->tower_bytes(), v->tower_host_bytes()} : TowerFacts{};
+}
+
+bool StepModelAdapter::tower_busy() const { return m_.vision() && m_.vision()->tower_busy(); }
+
+bool StepModelAdapter::prefill_inputs_need_tower(const int32_t *tokens, int n) { return m_.vision() && m_.vision()->needs_encode(tokens, n); }
+
+std::string StepModelAdapter::tower_upload() { return m_.vision() ? m_.vision()->upload_tower() : "no vision tower"; }
+
+void StepModelAdapter::tower_release() {
+  if (m_.vision()) (void)m_.vision()->release_tower();
+}
+
 void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {
   m_.use_slot(slot);
   m_.prefill(

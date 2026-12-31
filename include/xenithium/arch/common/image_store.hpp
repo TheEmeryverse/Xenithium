@@ -156,6 +156,77 @@ class ImageStore {
     }
   };
 
+  // Tower placement (--vision-tower dynamic; core::TowerPlacement drives it on the engine thread; the tower's own host
+  // copy, VisionTowerOptions::keep_host). A tower without one: tower_dynamic() false, tower_resident() true, the moves
+  // refuse; the engine never builds a placement over it.
+  //   tower_bytes: what an upload takes on each card; tower_busy: an encode under way or waiting; needs_encode: whether
+  //   tokens[0, m) name an image not encoded yet (it needs the tower); release_tower / upload_tower: "" or why not (an
+  //   upload that fails leaves the tower off the cards).
+  [[nodiscard]] bool tower_dynamic() const {
+    if constexpr (requires(const Tower &t) { t.host_bytes(); })
+      return tower_->host_bytes() > 0;
+    else
+      return false;
+  }
+  [[nodiscard]] bool tower_resident() const {
+    if constexpr (requires(const Tower &t) { t.resident(); })
+      return tower_->resident();
+    else
+      return true;  // no host copy: the tower is on the cards from the load and stays
+  }
+  [[nodiscard]] size_t tower_bytes() const {
+    if constexpr (requires(const Tower &t) { t.bytes(0); })
+      return tower_->bytes(0);
+    else
+      return 0;
+  }
+  [[nodiscard]] size_t tower_host_bytes() const {
+    if constexpr (requires(const Tower &t) { t.host_bytes(); })
+      return tower_->host_bytes();
+    else
+      return 0;
+  }
+  // An encode under way or waiting (the engine thread: the store's encode state is the engine's alone).
+  [[nodiscard]] bool tower_busy() const { return !ahead_.empty() || !in_tower_.empty() || tower_->encoding(); }
+  // Whether tokens[0, m) name an image that is not encoded yet and not on its way into the tower: the prompt needs the tower.
+  [[nodiscard]] bool needs_encode(const int32_t *tokens, int m) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int i = 0; i < m; ++i) {
+      if (tokens[i] < vocab_) continue;
+      auto b = by_base_.upper_bound(tokens[i]);
+      if (b == by_base_.begin()) continue;
+      --b;
+      const Entry &e = by_key_.at(b->second);
+      if (tokens[i] < e.base + e.tokens && !e.encoded) return true;
+    }
+    return false;
+  }
+  std::string release_tower() {
+    if constexpr (requires(Tower &t) { t.release_cards(); }) {
+      if (tower_busy()) return "an image encode is under way";
+      try {
+        tower_->release_cards();
+      } catch (const std::exception &e) {
+        return e.what();
+      }
+      return {};
+    } else {
+      return "this tower has no host copy to release";
+    }
+  }
+  std::string upload_tower() {
+    if constexpr (requires(Tower &t) { t.upload_cards(); }) {
+      try {
+        tower_->upload_cards();
+      } catch (const std::exception &e) {
+        return e.what();
+      }
+      return {};
+    } else {
+      return "this tower has no host copy to upload";
+    }
+  }
+
   // Any thread. The image (preprocessed) under its content key; nullptr + err when it can never fit (the tower or the
   // pool) or the pool cannot hold it now. host: the time it took so far (fetch, decode, resize, patchify); add() times
   // the key and keeps the sum for the encode's log line and stats().
