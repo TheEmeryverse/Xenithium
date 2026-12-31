@@ -58,6 +58,11 @@ class TowerPort {
   virtual void release() = 0;
   // The KV pool grows into the memory the tower gave back.
   virtual void take_back() = 0;
+  // The KV pool's physical memory is parked to host RAM for this tower (the full-pool path, Model::kv_park_host): the parked
+  // KV blocks text decoding, so the tower must go back the moment it is idle (advance demotes it at once, take_back copies the
+  // KV back) instead of staying hot for demote_idle_s. false when the pool is not parked (the free-page path, where the tower
+  // may stay hot between images).
+  virtual bool kv_parked() { return false; }
 };
 
 class TowerPlacement {

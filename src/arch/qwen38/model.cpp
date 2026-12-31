@@ -1842,6 +1842,7 @@ bool Model::kv_park_host() {
   const int pages = kv_committed_pages_;
   if (pages <= 0 || kvp_.high_water() < pages) return false;  // not a full pool: the free-page shrink is the path, not this
   if (lend_st_.on && lend_n_ > 0) return false;               // defensive: a full pool lends nothing; never park over a lent blob
+  const auto t0 = std::chrono::steady_clock::now();
   quiesce_for_kv();
   // the committed bytes of every array, contiguously per card (kv_unpark_host reads the same layout back)
   std::array<size_t, kMaxCards> total{};
@@ -1866,14 +1867,18 @@ bool Model::kv_park_host() {
   kv_pool_release(0);  // the physical memory back (whole chunks; the tree step area above the pool is untouched)
   kv_parked_pages_ = pages;
   kv_parked_ = true;
-  if (opt_.kv_commit_debug)
-    std::fprintf(stderr, "qwen38: KV parked to host: %d pages, the pool's physical memory given back for the vision tower\n", pages);
+  {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const long long mib = static_cast<long long>(total[0] >> 20);
+    std::fprintf(stderr, "qwen38: KV parked to host: %d pages, %lld MiB per card copied out, %.0f ms (the vision tower's room)\n", pages, mib, ms);
+  }
   return true;
 }
 
 void Model::kv_unpark_host() {
   if (!kv_parked_) return;
   const int pages = kv_parked_pages_;
+  const auto t0 = std::chrono::steady_clock::now();
   quiesce_for_kv();
   // map the memory again (no zero: the copy below restores every byte), then the KV back bit for bit
   try {
@@ -1904,8 +1909,10 @@ void Model::kv_unpark_host() {
   kv_parked_ = false;
   kv_parked_pages_ = 0;
   kv_hold_update();
-  if (opt_.kv_commit_debug)
-    std::fprintf(stderr, "qwen38: KV unparked: %d pages mapped and restored from host, the tower's room back to the pool\n", pages);
+  {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "qwen38: KV unparked: %d pages mapped and restored from host, %.0f ms (the tower's room back to the pool)\n", pages, ms);
+  }
 }
 
 // Grow or shrink the extensible pool to `pages` while serving (between steps; the engine has no step in flight). With KV

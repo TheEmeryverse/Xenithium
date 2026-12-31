@@ -126,16 +126,20 @@ bool TowerPlacement::ensure() {
 }
 
 void TowerPlacement::advance() {
-  bool up = false, down = false;
+  bool up = false, down = false, parked = false;
   double idle = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
     const double now = clock_();
     if (!on_card_ && opts_.policy == "card" && now >= hold_until_) up = true;
-    if (on_card_ && opts_.policy == "dynamic" && now - last_use_ >= opts_.demote_idle_s) down = true, idle = now - last_use_;
+    // The tower goes back the moment it is idle when the KV is parked to host for it: the parked KV blocks text decoding, so the
+    // room is given back at once (demote_now's take_back copies the KV back), not after demote_idle_s. On the free-page path the
+    // KV stays in VRAM, so the tower may stay hot between images as before.
+    parked = on_card_ && opts_.policy == "dynamic" && port_.kv_parked();
+    if (on_card_ && opts_.policy == "dynamic" && (parked || now - last_use_ >= opts_.demote_idle_s)) down = true, idle = now - last_use_;
   }
   if (up) promote_now("policy card");
-  else if (down && !port_.busy()) demote_now("no image for " + num(std::round(idle)) + " s");
+  else if (down && !port_.busy()) demote_now(parked ? "the KV is parked to host for the tower" : "no image for " + num(std::round(idle)) + " s");
 }
 
 double TowerPlacement::wait_s() const {

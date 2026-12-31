@@ -225,6 +225,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
         ask.partial = true;
         (void)e_.kv_resize_now(ask);
       }
+      bool kv_parked() override { return e_.m_.kv_parked(); }
       BatchEngine &e_;
     };
     tower_port_ = std::make_unique<Port>(*this);

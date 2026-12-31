@@ -86,6 +86,8 @@ struct FakePort final : core::TowerPort {
     ++back_calls;
     pages += free() / page;
   }
+  bool kv_parked_flag = false;  // the room was made by parking the KV to host (the full-pool path)
+  bool kv_parked() override { return kv_parked_flag; }
 };
 
 void test_placement() {
@@ -596,8 +598,31 @@ void test_engine_fixed() {
 
 }  // namespace
 
+// The KV parked to host for the tower (the full-pool path, Model::kv_park_host): the tower goes back the moment it is idle,
+// not after demote_idle_s, so the parked KV is copied back at once and text decoding is not blocked for the idle window. On
+// the free-page path (the KV not parked) the tower stays hot between images as before.
+void test_parked_release() {
+  FakePort port;
+  double now = 100;
+  auto clock = [&] { return now; };
+  core::TowerPlacement tp(port, core::TowerOptions{.demote_idle_s = 60, .card_reserve_mib = 20}, clock);
+  expect(tp.ensure() && tp.on_card(), "parked: the tower is promoted");
+  port.kv_parked_flag = true;  // the room was made by parking the KV to host
+  now += 1;                    // 1 s idle, far short of the 60 s demote_idle_s
+  tp.advance();
+  expect(!tp.on_card() && !port.up && port.release_calls == 1 && port.back_calls == 1,
+         "parked: 1 s idle but the KV is parked: the tower is released at once (take_back copies the KV back), not held for demote_idle_s");
+  // the free-page path: the KV not parked, the tower stays hot for demote_idle_s
+  port.kv_parked_flag = false;
+  expect(tp.ensure() && tp.on_card(), "parked: the tower is promoted again on the free-page path");
+  now += 1;
+  tp.advance();
+  expect(tp.on_card() && port.release_calls == 1, "parked: the KV not parked: 1 s idle keeps the tower hot (the old behaviour)");
+}
+
 int main() {
   test_placement();
+  test_parked_release();
   test_engine();
   test_engine_held();
   test_engine_stream_beside();
