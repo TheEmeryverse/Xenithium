@@ -86,6 +86,32 @@ class KvPages {
     while (h > 0 && ref_[static_cast<size_t>(h - 1)] == 0) --h;
     return h;
   }
+  // The pool grows to new_pool_pages (more than it holds): the added pages join the free list behind every page it
+  // holds now (they are handed out last), and every table entry and refcount stays as it is. false (unchanged): a
+  // fixed or scrambled pool, a lend limit below the pool (the added pages would sit above it), or no growth.
+  bool grow(int new_pool_pages) {
+    if (!shared_ || scramble_ || limit_ < pool_pages_ || new_pool_pages <= pool_pages_) return false;
+    std::vector<int32_t> add;
+    add.reserve(static_cast<size_t>(new_pool_pages - pool_pages_));
+    for (int p = new_pool_pages - 1; p >= pool_pages_; --p) add.push_back(p);
+    free_.insert(free_.begin(), add.begin(), add.end());
+    ref_.resize(static_cast<size_t>(new_pool_pages), 0);
+    pool_pages_ = limit_ = new_pool_pages;
+    return true;
+  }
+  // The pool shrinks to new_pool_pages (fewer than it holds, at least one slot's capacity): the pages above leave the free
+  // list. Only free pages go, none with a holder (a held, parked or saved page keeps the pool where it is, high_water()):
+  // false (unchanged) when one is held, for a fixed or scrambled pool, or while a lend limit sits below the pool (the lent
+  // pages are not free for the KV: the caller takes the limit up first).
+  bool shrink(int new_pool_pages) {
+    if (!shared_ || scramble_ || limit_ < pool_pages_ || new_pool_pages >= pool_pages_ || new_pool_pages < slot_pages_ ||
+        new_pool_pages < high_water())
+      return false;
+    free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int32_t p) { return p >= new_pool_pages; }), free_.end());
+    ref_.resize(static_cast<size_t>(new_pool_pages));
+    pool_pages_ = limit_ = new_pool_pages;
+    return true;
+  }
   // pages -> [1, pool_pages] (page 0 is what unmapped table entries address); false (unchanged): a scrambled or fixed
   // pool, or below high_water
   bool set_limit(int pages) {
@@ -106,6 +132,14 @@ class KvPages {
     return n * kPageTokens;
   }
   int held_pages(int slot) const { return held_.at(static_cast<size_t>(slot)); }
+  // 1 + the highest physical page the slot maps (0: none): the pool cannot shrink below it while the slot holds it
+  int slot_high(int slot) const {
+    int h = 0;
+    if (!shared_) return held_.at(static_cast<size_t>(slot));
+    const size_t row = static_cast<size_t>(slot) * slot_pages_;
+    for (int i = 0; i < held_.at(static_cast<size_t>(slot)); ++i) h = std::max(h, table_[row + i] + 1);
+    return h;
+  }
   static int pages_for(int64_t tokens) { return static_cast<int>((std::max<int64_t>(tokens, 0) + kPageTokens - 1) / kPageTokens); }
 
   bool reserve(int slot, int64_t tokens) {
@@ -179,6 +213,8 @@ class KvPages {
     if (!scramble_) std::sort(free_.begin(), free_.end(), std::greater<int32_t>());
     return true;
   }
+  // holders of physical page p (tests, gauges)
+  int holders(int32_t p) const { return shared_ ? ref_.at(static_cast<size_t>(p)) : 1; }
   bool page_shared(int slot, int i) const {
     return shared_ && i >= 0 && i < held_.at(static_cast<size_t>(slot)) && ref_[static_cast<size_t>(table_[static_cast<size_t>(slot) * slot_pages_ + i])] > 1;
   }
