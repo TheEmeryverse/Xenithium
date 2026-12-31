@@ -180,6 +180,15 @@ constexpr Setting kEntries[] = {
      .delivery = Delivery::environment, .hidden = true,
      .brief = "qwen38 with `--kv-pool-tokens auto`: log the tightest card's free memory after the KV pool's memory is mapped and again after every "
          "committed page was written once (the driver counts memory as used only when it is written). Off by default; `1` turns it on."},
+    {.key = "XEN_KV_PARK_FORCE", .label = "Force the full-pool KV park", .group = Group::capacity, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Test switch: park the KV to host on demand even when the pool is not full (the free-page shrink is the usual path). Off by default; `1` turns it on."},
+    {.key = "XEN_KV_PARK_BREAKDOWN", .label = "KV park phase timings", .group = Group::capacity, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Test switch: time each phase of the KV park and unpark separately. Off by default; `1` turns it on."},
+    {.key = "XEN_KV_PARK_KEEP_BUF", .label = "Keep the KV park host buffer", .group = Group::capacity, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Keep the pinned host buffer across KV parks instead of allocating one per park, so the repeat park skips its host alloc. Off by default; `1` turns it on."},
     {.key = "XEN_ENABLE_RUNTIME_CONTROL", .flag = "--enable-runtime-control", .label = "Runtime control of the KV pool", .group = Group::capacity,
      .kind = Kind::toggle, .bind = bind<&serve::Options::enable_runtime_control>(), .value_hint = "0|1", .presence_flag = true, .moves_memory = true,
      .brief = "Switches on vLLM's runtime control routes, for admins (a loopback peer, or the admin token): `GET /runtime_control` reads the KV pool "
