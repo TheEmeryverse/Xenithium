@@ -10,6 +10,7 @@ namespace {
 constexpr Choice kChatTemplateChoices[] = {{"auto", "auto (checkpoint template)"}, {"builtin", "built-in renderer"},
     {"jinja", "checkpoint template only"}};
 constexpr Choice kHostChoices[] = {{"0.0.0.0", "0.0.0.0 (LAN)"}, {"127.0.0.1", "127.0.0.1 (this host)"}};
+constexpr Choice kVisionReaderChoices[] = {{"gpu", "gpu (the tower on the cards)"}, {"cpu", "cpu (the tower in host RAM)"}};
 constexpr Choice kVisionMaxPixelsChoices[] = {{"262144"}, {"1048576"}, {"4194304"}};
 constexpr Choice kVisionImagesChoices[] = {{"4"}, {"16"}, {"64"}};
 constexpr Choice kMediaDomainsNames[] = {{"", "any host"}};
@@ -77,6 +78,19 @@ constexpr Setting kEntries[] = {
          "Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B from the auto KV pool. "
          "nemochonk: about 2 GiB per card on two cards (the encoder's layers split over the cards, the image rows on each), from the hot experts: with the "
          "shipped preset on two B70, 435 of 14,848 experts move to host RAM."},
+    {.key = "XEN_VISION_READER", .flag = "--vision-reader", .label = "Vision encoder location", .group = Group::model_network, .kind = Kind::choice,
+     .bounds = {.choices = kVisionReaderChoices}, .bind = bind<&serve::Options::vision_reader>(), .value_hint = "gpu|cpu",
+     .needs = {Capability::cpu_vision}, .output = Output::numerics, .moves_memory = true, .file = FileScope::model,
+     .brief = "qwen38, qwen35: where the vision tower's encode runs. The tower's weights and its scratch live in host RAM instead of the cards' "
+         "VRAM, so the cards keep the memory for the model; the encoded image rows still live on every card (the embedding gather reads them).\n"
+         "\n"
+         "`gpu`  the tower on the cards, as before\n"
+         "`cpu`  the tower in host RAM: no per-card VRAM for the tower or its scratch\n"
+         "\n"
+         "Gives: + the tower's VRAM (about 1.1 GiB per card at the default image size) back to the hot experts / the KV pool, image input kept.\n"
+         "Takes: - speed: the host encode is plain loops, far slower than the cards' (a correct, not fast, path for now).\n"
+         "Needs: image input on (XEN_VISION 1); a Qwen3-VL-family checkpoint.\n"
+         "Output: changes in the last bits (the host encode rounds differently from the cards')."},
     {.key = "XEN_VISION_MAX_PIXELS", .flag = "--vision-max-pixels", .label = "Image size cap", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 65536, .hi = 16777216, .choices = kVisionMaxPixelsChoices}, .bind = bind<&serve::Options::vision_max_pixels>(), .unit = "pixels",
      .value_hint = "N", .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,

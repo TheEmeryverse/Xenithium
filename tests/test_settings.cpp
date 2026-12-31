@@ -258,6 +258,31 @@ void test_needs() {
          "launch_values: an unused setting is launched at its default");
 }
 
+// XEN_VISION_READER: the capability gate (only the two Qwen3-VL-family archs have the CPU tower), the image-input
+// needs rule, and the value's closed list.
+void test_vision_reader() {
+  const st::Setting *s = st::catalog().find("XEN_VISION_READER");
+  expect(s && s->flag == "--vision-reader" && s->needs.has(st::Capability::cpu_vision) && s->moves_memory &&
+             st::catalog().default_of(*s) == "gpu" && serve::Options{}.vision_reader == "gpu",
+         "XEN_VISION_READER: a choice the memory plan reads, default gpu, the option's initialiser the same");
+  expect(unused_on("qwen38", "XEN_VISION_READER", {{"XEN_VISION", "1"}}).empty() &&
+             unused_on("qwen35", "XEN_VISION_READER", {{"XEN_VISION", "1"}}).empty(),
+         "needs: the Qwen family's two archs read it with image input on");
+  expect(unused_on("qwen38", "XEN_VISION_READER", {}) == "needs image input on" &&
+             unused_on("qwen38", "XEN_VISION_READER", {{"XEN_VISION", "0"}}) == "needs image input on",
+         "needs: image input off greys it with its why, at the defaults too");
+  for (const char *arch : {"llama", "muse_glimmer", "nemochonk", "flint"})
+    expect(unused_on(arch, "XEN_VISION_READER", {{"XEN_VISION", "1"}}) == std::string("ignored for ") + arch,
+           std::string(arch) + ": no CPU vision capability, the setting is ignored even with image input on");
+  expect(!finding_on(check_on("qwen38", {{"XEN_VISION", "1"}, {"XEN_VISION_READER", "cpu"}}), "XEN_VISION_READER") &&
+             !finding_on(check_on("qwen38", {{"XEN_VISION", "1"}, {"XEN_VISION_READER", "gpu"}}), "XEN_VISION_READER"),
+         "the value: gpu and cpu are both quiet");
+  const st::Report refused = check_on("qwen38", {{"XEN_VISION", "1"}, {"XEN_VISION_READER", "npu"}});
+  const st::Finding *bad = finding_on(refused, "XEN_VISION_READER");
+  expect(bad && bad->rule == "value.choice" && bad->severity == st::Severity::error && has(bad->message, "gpu, cpu"),
+         "the value: a word outside the list is refused with the list (" + (bad ? bad->message : std::string()) + ")");
+}
+
 void test_refuses_and_warns() {
   expect(finding(check_on("qwen38", {{"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "9"}}), "step-rows.eight-holds-eight"), "refuses: fires when it holds");
   expect(!finding(check_on("qwen38", {{"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "8"}}), "step-rows.eight-holds-eight"), "refuses: quiet when it does not");
@@ -683,6 +708,7 @@ int main() {
   test_listed();
   test_rule_tables();
   test_needs();
+  test_vision_reader();
   test_refuses_and_warns();
   test_unsupported();
   test_tp_split();

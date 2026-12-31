@@ -63,6 +63,7 @@ enum class Capability : uint8_t {
   draft_scheduling,
   onednn_prefill,
   vision,
+  cpu_vision,
   kv_lend,
   dense_step,
   gqa_prefill,
@@ -71,7 +72,7 @@ enum class Capability : uint8_t {
   step_graphs,
   resume_align,
 };
-inline constexpr int kCapabilityCount = 29;
+inline constexpr int kCapabilityCount = 30;
 
 class Capabilities {
  public:
