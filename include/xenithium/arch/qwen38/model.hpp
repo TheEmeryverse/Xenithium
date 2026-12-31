@@ -1329,9 +1329,12 @@ class Model {
   std::array<std::shared_ptr<rt::VmmBackend>, kMaxCards> kv_vmm_be_;
   int kv_committed_pages_ = 0;
   // The KV pool parked to host (kv_park_host): one pinned host buffer per card holding the committed KV bytes (the arrays'
-  // committed bytes, contiguously, in kv_vmm_ order), the pages parked, and whether it is parked. The buffer is allocated on the
-  // first park and freed on the unpark (the park is rare; the host RAM is not held between vision requests).
+  // committed bytes, contiguously, in kv_vmm_ order), the pages parked, and whether it is parked. By default the buffer is
+  // allocated on the first park and freed on the unpark (the park is rare; the host RAM is not held between vision requests).
+  // With XEN_KV_PARK_KEEP_BUF it is kept across parks (kv_park_buf_cap_ tracks its size so a later, larger pool reallocates),
+  // trading the held host RAM for a park that skips the per-park allocation.
   std::array<std::vector<uint8_t *>, kMaxCards> kv_park_buf_;
+  std::array<size_t, kMaxCards> kv_park_buf_cap_ = {};
   int kv_parked_pages_ = 0;
   bool kv_parked_ = false;
   int kv_peak_pages_ = 0;  // the largest pool held so far: a grow back to it keeps only the graphs' room free (kv_resize_state)

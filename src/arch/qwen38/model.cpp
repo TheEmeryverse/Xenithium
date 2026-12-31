@@ -1148,6 +1148,9 @@ Model::~Model() {
   for (auto &r : snaps_)
     for (void *h : r.host)
       if (h) fab_.release(h);
+  for (int c = 0; c < nc_; ++c)  // a kept park buffer (XEN_KV_PARK_KEEP_BUF) is freed here, not at the unpark
+    for (void *p : kv_park_buf_[static_cast<size_t>(c)])
+      if (p) fab_.release(p);
 }
 
 void Model::use_slot(int slot) {
@@ -1840,18 +1843,29 @@ int64_t Model::kv_pool_release(int pages) {
 bool Model::kv_park_host() {
   if (!kv_extensible() || !kvp_.shared() || kv_parked_) return false;
   const int pages = kv_committed_pages_;
-  if (pages <= 0 || kvp_.high_water() < pages) return false;  // not a full pool: the free-page shrink is the path, not this
+  static const bool park_force = util::env_flag("XEN_KV_PARK_FORCE");  // test: park on demand even when the pool is not full (Xenithium)
+  static const bool park_bd = util::env_flag("XEN_KV_PARK_BREAKDOWN");  // test: time each phase of the park separately (Xenithium)
+  if (pages <= 0 || (kvp_.high_water() < pages && !park_force)) return false;  // not a full pool: the free-page shrink is the path, not this
   if (lend_st_.on && lend_n_ > 0) return false;               // defensive: a full pool lends nothing; never park over a lent blob
   const auto t0 = std::chrono::steady_clock::now();
   quiesce_for_kv();
+  const auto t_quiesce = std::chrono::steady_clock::now();
   // the committed bytes of every array, contiguously per card (kv_unpark_host reads the same layout back)
   std::array<size_t, kMaxCards> total{};
   for (int c = 0; c < nc_; ++c)
     for (const auto &v : kv_vmm_[static_cast<size_t>(c)]) total[static_cast<size_t>(c)] += static_cast<size_t>(pages) * v.per_page;
+  double alloc_ms = 0.0;
   try {
     for (int c = 0; c < nc_; ++c) {
       auto &buf = kv_park_buf_[static_cast<size_t>(c)];
-      if (buf.empty()) buf.push_back(static_cast<uint8_t *>(fab_.alloc_host(std::max<size_t>(total[static_cast<size_t>(c)], 64))));
+      const size_t need = std::max<size_t>(total[static_cast<size_t>(c)], 64);
+      const auto t_a0 = std::chrono::steady_clock::now();
+      if (buf.empty() || kv_park_buf_cap_[static_cast<size_t>(c)] < need) {  // first park, or a kept buffer too small for a larger pool
+        if (!buf.empty()) fab_.release(buf.back());
+        buf.push_back(static_cast<uint8_t *>(fab_.alloc_host(need)));
+        kv_park_buf_cap_[static_cast<size_t>(c)] = need;
+      }
+      if (park_bd) alloc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_a0).count();
       size_t off = 0;
       for (auto &v : kv_vmm_[static_cast<size_t>(c)]) {
         const size_t bytes = static_cast<size_t>(pages) * v.per_page;
@@ -1863,10 +1877,18 @@ bool Model::kv_park_host() {
     std::fprintf(stderr, "qwen38: KV park to host failed: %s; the pool stays committed\n", e.what());
     return false;
   }
+  const auto t_copy = std::chrono::steady_clock::now();
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  const auto t_wait = std::chrono::steady_clock::now();
   kv_pool_release(0);  // the physical memory back (whole chunks; the tree step area above the pool is untouched)
+  const auto t_rel = std::chrono::steady_clock::now();
   kv_parked_pages_ = pages;
   kv_parked_ = true;
+  if (park_bd)
+    std::fprintf(stderr, "qwen38: KV park breakdown: quiesce %.0f ms, host alloc %.0f ms, copy %.0f ms, release %.0f ms\n",
+                 std::chrono::duration<double, std::milli>(t_quiesce - t0).count(), alloc_ms,
+                 std::chrono::duration<double, std::milli>(t_wait - t_copy).count(),
+                 std::chrono::duration<double, std::milli>(t_rel - t_wait).count());
   {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const long long mib = static_cast<long long>(total[0] >> 20);
@@ -1878,12 +1900,17 @@ bool Model::kv_park_host() {
 void Model::kv_unpark_host() {
   if (!kv_parked_) return;
   const int pages = kv_parked_pages_;
+  static const bool park_bd = util::env_flag("XEN_KV_PARK_BREAKDOWN");  // test: time each phase of the unpark separately (Xenithium)
+  static const bool keep_buf = util::env_flag("XEN_KV_PARK_KEEP_BUF");  // keep the pinned host buffer across parks (no per-park alloc) (Xenithium)
   const auto t0 = std::chrono::steady_clock::now();
   quiesce_for_kv();
+  const auto t_quiesce = std::chrono::steady_clock::now();
+  auto t_remap = t_quiesce;
   // map the memory again (no zero: the copy below restores every byte), then the KV back bit for bit
   try {
     for (int c = 0; c < nc_; ++c)
       for (auto &v : kv_vmm_[static_cast<size_t>(c)]) v.region->commit(0, static_cast<size_t>(pages) * v.per_page);
+    t_remap = std::chrono::steady_clock::now();
   } catch (const std::exception &e) {
     std::fprintf(stderr, "qwen38: KV unpark remap of %d pages failed: %s; the KV stays parked in host RAM\n", pages, e.what());
     return;
@@ -1897,15 +1924,26 @@ void Model::kv_unpark_host() {
       off += bytes;
     }
   }
+  const auto t_copy = std::chrono::steady_clock::now();
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  const auto t_wait = std::chrono::steady_clock::now();
   // the books: the committed pages are mapped and written again (the copy restored them), the hold measured afresh
   for (int c = 0; c < nc_; ++c)
     for (auto &v : kv_vmm_[static_cast<size_t>(c)]) v.zeroed = static_cast<size_t>(pages) * v.per_page;
-  for (int c = 0; c < nc_; ++c)
-    if (!kv_park_buf_[static_cast<size_t>(c)].empty()) {
-      fab_.release(kv_park_buf_[static_cast<size_t>(c)].back());
-      kv_park_buf_[static_cast<size_t>(c)].clear();
-    }
+  if (!keep_buf)
+    for (int c = 0; c < nc_; ++c)
+      if (!kv_park_buf_[static_cast<size_t>(c)].empty()) {
+        fab_.release(kv_park_buf_[static_cast<size_t>(c)].back());
+        kv_park_buf_[static_cast<size_t>(c)].clear();
+        kv_park_buf_cap_[static_cast<size_t>(c)] = 0;
+      }
+  const auto t_free = std::chrono::steady_clock::now();
+  if (park_bd)
+    std::fprintf(stderr, "qwen38: KV unpark breakdown: quiesce %.0f ms, remap %.0f ms, copy %.0f ms, free buf %.0f ms\n",
+                 std::chrono::duration<double, std::milli>(t_quiesce - t0).count(),
+                 std::chrono::duration<double, std::milli>(t_remap - t_quiesce).count(),
+                 std::chrono::duration<double, std::milli>(t_wait - t_copy).count(),
+                 std::chrono::duration<double, std::milli>(t_free - t_wait).count());
   kv_parked_ = false;
   kv_parked_pages_ = 0;
   kv_hold_update();

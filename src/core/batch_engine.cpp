@@ -182,7 +182,8 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
           // At one context (a single slot's whole pool) the pool is not stuck: the pages above the resident sequence's high water
           // are free, and the sequence's own KV is kept (save, don't drop) by flooring the shrink at the high water and evicting nothing.
           const bool at_least = pool <= ks.least;
-          if (at_least && ks.high_water >= pool) {
+          static const bool park_force = util::env_flag("XEN_KV_PARK_FORCE");  // test: force the full-pool park on demand (Xenithium)
+          if (at_least && (ks.high_water >= pool || park_force)) {
             // A full pool: the resident sequence holds every page, so the free-page shrink has nothing to give. Park the KV to host
             // RAM, give the pool's whole physical memory back, and let the tower take the VRAM; take_back copies the KV back when the
             // tower is released. The text requests wait for the encode (the engine blocks the prompt that asked).
