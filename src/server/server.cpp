@@ -37,6 +37,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xenithium/memory/kv_sizing.hpp"
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
@@ -1601,6 +1602,7 @@ struct Server::Impl final : core::EventSink {
       const std::string id = p.substr(std::strlen("/v1/responses/"));
       return send_error(c, {404, "Response with id '" + id.substr(0, id.find('/')) + "' not found.", "NotFoundError", "response_id"}, ka);
     }
+    if (cfg.enable_runtime_control && (p == "/runtime_control" || p.rfind("/runtime_control/", 0) == 0)) return handle_runtime_control(c, req, p);
     if (!get && !head) {
       if (p == "/health" || p == "/ping" || p == "/v1/models" || p == "/metrics" || p == "/version" ||
           p.rfind("/v1/models/", 0) == 0)
@@ -1739,6 +1741,175 @@ struct Server::Impl final : core::EventSink {
     if (std::optional<std::string> key = keys.name_of(bearer_of(req))) return *key;
     if (const std::string* named = req.header("x-xenithium-client"); named && admin_token_ok(req) && valid_client_name(*named)) return *named;
     return c.peer.address;
+  }
+
+  // ------------------------------------------------------------------ runtime control (--enable-runtime-control)
+
+  // The pool as the control routes report it: blocks (64 tokens), held by requests, parked, free, the physical KV memory per card.
+  Value runtime_control_body(const core::Stats &st) {
+    const int64_t bt = 64;
+    Value kv = Value::object();
+    kv.set("blocks", Value::integer(st.kv_pool_tokens / bt));
+    kv.set("block_tokens", Value::integer(bt));
+    kv.set("blocks_used", Value::integer(std::max<int64_t>(0, st.kv_used_tokens - st.kv_cached_free_tokens) / bt));
+    kv.set("blocks_cached_free", Value::integer(st.kv_cached_free_tokens / bt));
+    kv.set("blocks_free", Value::integer(std::max<int64_t>(0, st.kv_pool_tokens - st.kv_used_tokens) / bt));
+    kv.set("usage", Value::real(memory::kv_usage_fraction(st.kv_pool_tokens, st.kv_used_tokens, st.kv_cached_free_tokens)));
+    kv.set("committed_bytes_per_card", Value::integer(st.kv_committed_bytes));
+    kv.set("running", Value::integer(st.running));
+    kv.set("waiting", Value::integer(st.waiting));
+    kv.set("preemptions", Value::integer(static_cast<int64_t>(st.preemptions)));
+    kv.set("resizes_grown", Value::integer(static_cast<int64_t>(st.kv_resize_grows)));
+    kv.set("resizes_shrunk", Value::integer(static_cast<int64_t>(st.kv_resize_shrinks)));
+    kv.set("resizes_refused", Value::integer(static_cast<int64_t>(st.kv_resize_refusals)));
+    Value body = Value::object();
+    body.set("schema", Value::string("xenithium.runtime_control/1"));
+    body.set("kv", std::move(kv));
+    body.set("tower", tower_state_json(st));
+    return body;
+  }
+
+  static Value resize_result_json(const memory::KvResizeResult &r) {
+    Value v = Value::object();
+    v.set("schema", Value::string("xenithium.kv_resize/1"));
+    v.set("ok", Value::boolean(r.ok));
+    v.set("verdict", Value::string(r.verdict));
+    if (!r.reason.empty()) v.set("reason", Value::string(r.reason));
+    v.set("partial", Value::boolean(r.partial));
+    v.set("clamped", Value::boolean(r.clamped));
+    v.set("block_tokens", Value::integer(r.block_tokens));
+    v.set("blocks_before", Value::integer(r.blocks_before));
+    v.set("blocks_after", Value::integer(r.blocks_after));
+    v.set("blocks_asked", Value::integer(r.blocks_asked));
+    v.set("released_bytes_per_card", Value::integer(r.released_bytes));
+    v.set("committed_bytes_per_card", Value::integer(r.committed_bytes));
+    v.set("parked_dropped", Value::integer(r.evicted_parked));
+    v.set("ms", Value::real(r.ms));
+    return v;
+  }
+
+  // The vision tower as the control routes report it (vLLM's `tower` part): `dynamic` false when the engine has none that moves (the
+  // tower is on the cards for good, or image input is off); else its policy, place and the moves so far.
+  static Value tower_state_json(const core::Stats &st) {
+    Value v = Value::object();
+    const core::TowerView &t = st.tower;
+    v.set("dynamic", Value::boolean(t.present));
+    if (!t.present) return v;
+    v.set("policy", Value::string(t.policy));
+    v.set("place", Value::string(t.place));
+    v.set("phase", Value::string(t.phase));
+    v.set("demote_idle_s", Value::real(t.demote_idle_s));
+    v.set("card_reserve_mib", Value::integer(t.card_reserve_mib));
+    v.set("bytes_per_card", Value::integer(static_cast<int64_t>(t.bytes_per_card)));
+    v.set("host_bytes", Value::integer(static_cast<int64_t>(t.host_bytes)));
+    v.set("promotions", Value::integer(static_cast<int64_t>(t.promotions)));
+    v.set("demotions", Value::integer(static_cast<int64_t>(t.demotions)));
+    v.set("failed_promotions", Value::integer(static_cast<int64_t>(t.failed_promotions)));
+    v.set("last_room_ms", Value::real(t.last_room_ms));
+    v.set("last_upload_ms", Value::real(t.last_upload_ms));
+    v.set("last_release_ms", Value::real(t.last_release_ms));
+    v.set("idle_s", Value::real(t.idle_s));
+    v.set("last_error", t.last_error.empty() ? Value() : Value::string(t.last_error));
+    return v;
+  }
+
+  // GET /runtime_control, POST /runtime_control/kv.resize {"blocks": N, "partial": bool, "evict_parked": bool},
+  // POST /runtime_control/kv.fit {"partial": bool}, POST /runtime_control/tower.set {"policy": ..., "demote_idle_s": ...,
+  // "card_reserve_mib": ...}, /tower.promote, /tower.demote (admins; vLLM's runtime control, names after l35's). The engine thread
+  // does the moves between steps (core::Engine::kv_resize, tower_op); the answer says what happened, a refusal is 409 with the reason.
+  void handle_runtime_control(Conn *c, const http::Request &req, const std::string &p) {
+    const bool ka = req.keep_alive, head = req.method == "HEAD", get = head || req.method == "GET", post = req.method == "POST";
+    const ApiError wrong_method{405, "Method Not Allowed", "MethodNotAllowed"};
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
+    if (p == "/runtime_control") {
+      if (!get) return send_error(c, wrong_method, ka);
+      return send_json(c, 200, json::dump(runtime_control_body(engine.stats())), ka, head);
+    }
+    if (p == "/runtime_control/tower.set" || p == "/runtime_control/tower.promote" || p == "/runtime_control/tower.demote") {
+      if (!post) return send_error(c, wrong_method, ka);
+      return handle_tower_op(c, req, p.substr(std::string("/runtime_control/").size()));
+    }
+    const bool fit = p == "/runtime_control/kv.fit";
+    if (!fit && p != "/runtime_control/kv.resize") return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
+    if (!post) return send_error(c, wrong_method, ka);
+    Value body = Value::object();
+    if (!req.body.empty() && (!json::parse(req.body, body) || !body.is_object()))
+      return send_error(c, {400, "the body must be a JSON object", "BadRequestError"}, ka);
+    memory::KvResizeAsk ask;
+    ask.kind = fit ? memory::KvResizeAsk::Kind::fit : memory::KvResizeAsk::Kind::blocks;
+    ApiError err;
+    long long blocks = 0;
+    bool present = false;
+    if (!read_int(body, "blocks", blocks, present, err) || !read_bool(body, "partial", ask.partial, err) ||
+        !read_bool(body, "evict_parked", ask.evict_parked, err))
+      return send_error(c, err, ka);
+    if (!fit) {
+      if (!present || blocks < 1) return send_error(c, {400, "kv.resize needs {\"blocks\": N} with N >= 1 (blocks of 64 tokens)", "BadRequestError", "blocks"}, ka);
+      ask.blocks = blocks;
+    }
+    const memory::KvResizeResult r = engine.kv_resize(ask);
+    std::fprintf(stderr, "server: runtime control %s: %s (%lld -> %lld blocks)%s%s\n", fit ? "kv.fit" : "kv.resize", r.ok ? r.verdict.c_str() : "refused",
+                 static_cast<long long>(r.blocks_before), static_cast<long long>(r.blocks_after), r.reason.empty() ? "" : ": ", r.reason.c_str());
+    send_json(c, r.ok ? 200 : 409, json::dump(resize_result_json(r)), ka);
+  }
+
+  // POST /runtime_control/tower.set (vLLM's names). The engine thread does the move between steps (the KV pool gives the room, the
+  // weights go up); 400: a malformed body, nothing changed; 409 with the reason: refused (no dynamic tower in this engine:
+  // `restart_required`; policy host; a tower already where it was asked to go; the KV pool could not give the room).
+  void handle_tower_op(Conn *c, const http::Request &req, const std::string &op) {
+    const bool ka = req.keep_alive;
+    Value body = Value::object();
+    if (!req.body.empty() && (!json::parse(req.body, body) || !body.is_object()))
+      return send_error(c, {400, "the body must be a JSON object", "BadRequestError"}, ka);
+    core::Engine::TowerAsk ask;
+    if (op == "tower.set") {
+      ask.op = core::Engine::TowerAsk::Op::set;
+      for (const auto &kv : body.obj)
+        if (kv.first != "policy" && kv.first != "demote_idle_s" && kv.first != "card_reserve_mib")
+          return send_error(c, {400, "unknown tower settings [" + kv.first + "]; known: [card_reserve_mib, demote_idle_s, policy]", "BadRequestError", kv.first}, ka);
+      if (const Value *pol = body.get("policy"); pol && !pol->is_null()) {
+        if (!pol->is_string()) return send_error(c, {400, "policy must be a string: dynamic or card", "BadRequestError", "policy"}, ka);
+        ask.policy = pol->str;
+      }
+      ApiError err;
+      double idle = 0;
+      if (const Value *d = body.get("demote_idle_s"); d && !d->is_null()) {
+        if (!read_number(body, "demote_idle_s", idle, err)) return send_error(c, err, ka);
+        if (!(idle >= 0)) return send_error(c, {400, "demote_idle_s must be a number >= 0", "BadRequestError", "demote_idle_s"}, ka);
+        ask.demote_idle_s = idle;
+      }
+      long long mib = 0;
+      bool present = false;
+      if (!read_int(body, "card_reserve_mib", mib, present, err)) return send_error(c, err, ka);
+      if (present) {
+        if (mib < 0 || mib > 65536) return send_error(c, {400, "card_reserve_mib must be an integer >= 0", "BadRequestError", "card_reserve_mib"}, ka);
+        ask.card_reserve_mib = static_cast<int>(mib);
+      }
+    } else {
+      if (!body.obj.empty()) return send_error(c, {400, op + " takes no settings; unknown: " + body.obj.begin()->first, "BadRequestError", body.obj.begin()->first}, ka);
+      ask.op = op == "tower.promote" ? core::Engine::TowerAsk::Op::promote : core::Engine::TowerAsk::Op::demote;
+    }
+    const core::Engine::TowerResult r = engine.tower_op(ask);
+    std::fprintf(stderr, "server: runtime control %s: %s%s%s\n", op.c_str(), r.ok ? "applied" : "refused", r.reason.empty() ? "" : ": ", r.reason.c_str());
+    Value v = Value::object();
+    v.set("schema", Value::string("xenithium.tower_op/1"));
+    v.set("ok", Value::boolean(r.ok));
+    if (!r.ok) {
+      v.set("reason", Value::string(r.reason));
+      if (r.restart_required) v.set("restart_required", Value::boolean(true));
+      return send_json(c, 409, json::dump(v), ka);
+    }
+    v.set("op", Value::string(op));
+    Value changes = Value::object();
+    for (const auto &[name, ba] : r.changes) {
+      Value pair = Value::array();
+      pair.push(Value::string(ba.first));
+      pair.push(Value::string(ba.second));
+      changes.set(name, std::move(pair));
+    }
+    v.set("changes", std::move(changes));
+    v.set("tower", tower_state_json(engine.stats()));
+    send_json(c, 200, json::dump(v), ka);
   }
 
   // ------------------------------------------------------------------ the console's endpoints
@@ -2150,7 +2321,23 @@ struct Server::Impl final : core::EventSink {
     if (st.kv_pool_tokens > 0) {  // the shared KV pool
       metric("vllm:kv_cache_usage_perc", "gauge", "KV pool usage (1 = full).", static_cast<double>(st.kv_used_tokens) / static_cast<double>(st.kv_pool_tokens));
       metric("vllm:num_preemptions_total", "counter", "Requests preempted to free KV pages.", static_cast<double>(st.preemptions));
+      metric("vllm:num_gpu_blocks", "gauge", "KV blocks (64 tokens) in the shared pool now; it changes with a runtime resize.", static_cast<double>(st.kv_pool_tokens / 64));
       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
+      if (st.kv_committed_bytes > 0)
+        metric("xenithium:kv_pool_committed_bytes", "gauge", "Physical device memory the KV pool holds per card (the tightest card).", static_cast<double>(st.kv_committed_bytes));
+      metric("xenithium:kv_pool_grows_total", "counter", "Runtime resizes that grew the KV pool.", static_cast<double>(st.kv_resize_grows));
+      metric("xenithium:kv_pool_shrinks_total", "counter", "Runtime resizes that shrank the KV pool.", static_cast<double>(st.kv_resize_shrinks));
+      metric("xenithium:kv_resize_refusals_total", "counter", "Runtime resizes of the KV pool that were refused (held blocks, the cards' memory).", static_cast<double>(st.kv_resize_refusals));
+      if (st.tower.present) {  // --vision-tower dynamic
+        metric("xenithium:vision_tower_resident", "gauge", "1 while the vision tower is on the cards, 0 while it waits in host memory.", st.tower.place == "card" ? 1.0 : 0.0);
+        metric("xenithium:vision_tower_bytes_per_card", "gauge", "What the vision tower takes on each card while it is there (weights and scratch).", static_cast<double>(st.tower.bytes_per_card));
+        metric("xenithium:vision_tower_promotions_total", "counter", "Times the vision tower came up to the cards.", static_cast<double>(st.tower.promotions));
+        metric("xenithium:vision_tower_demotions_total", "counter", "Times the vision tower went back to host memory.", static_cast<double>(st.tower.demotions));
+        metric("xenithium:vision_tower_failed_promotions_total", "counter", "Promotions that found no room or failed to upload (the prompt waited and tried again).",
+               static_cast<double>(st.tower.failed_promotions));
+        metric("xenithium:vision_tower_upload_seconds", "gauge", "The last promotion's upload time (the KV shrink is in vision_tower_room_seconds).", st.tower.last_upload_ms / 1e3);
+        metric("xenithium:vision_tower_room_seconds", "gauge", "The last promotion's time to get the room from the KV pool.", st.tower.last_room_ms / 1e3);
+      }
       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
     }
     // the prefix cache (tokens: the prompts looked up, the prompt tokens continued from cached states)
