@@ -1321,7 +1321,12 @@ void test_app(const std::string &root) {
   }
   expect(app.values().at("XEN_PORT") == "8000" && app.values().at("XEN_SLOTS") == "4", "a model without a settings file starts from the defaults (moe-a's port and slots stay in its file)");
   expect(app.values().at("XEN_SERVED_NAME") == "dense-b", "switching the model retakes the served name from its folder name");
-  expect(has(s, "KV pool") && has(s, "Checkpoint drafter"), "qwen35 settings shown after the switch");
+  expect(has(s, "KV pool"), "qwen35 settings shown after the switch");
+  // The capacity group grew two rows (GPU memory utilization, runtime control of the KV pool): the drafter's row is below the
+  // fold now. It is the qwen35-only setting that proves the switch reloaded the list, so a search finds it, as it would for a user.
+  s = run({ch('/'), ch('c'), ch('h'), ch('e'), ch('c'), ch('k'), ch('p'), ch('o'), ch('i'), ch('n'), ch('t'), ch(' '), ch('d'), ch('r'), ch('a'), ch('f'), ch('t'), ch('e'), ch('r'), Key::of(Key::Enter)});
+  expect(has(s, "Checkpoint drafter"), "the qwen35-only Checkpoint drafter is listed after the switch (a search finds it)");
+  run({Key::of(Key::Esc)});
   expect(!has(app.preview(), "--hot-rank"), "a qwen38-only setting is left at its default (no --hot-rank) for qwen35");
   // The DFlash drafter is picked, not typed: Enter lists the DFlash 2 checkpoints under the models directory.
   s = run({ch('/'), ch('f'), ch('l'), ch('a'), Key::of(Key::Enter), Key::of(Key::Enter)});
