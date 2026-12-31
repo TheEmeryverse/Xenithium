@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -271,6 +272,26 @@ class StepModel {
     return true;
   }
   virtual void prefill_inputs_abort() {}
+  // The vision tower's placement (--vision-tower dynamic; core/tower_placement.hpp). A model with a dynamic tower answers
+  // tower_facts().dynamic; the engine then keeps the tower in host memory until a prompt names an image not encoded yet
+  // (prefill_inputs_need_tower over the rest of the prompt), uploads it (tower_upload: "" or why not) after the KV pool
+  // gave the room, and sends it back (tower_release) after the idle time. vram_free_bytes: the tightest card's free VRAM now
+  // (-1: not known); kv_page_bytes: the physical bytes of one KV page on a card (0: not known).
+  struct TowerFacts {
+    bool dynamic = false;
+    bool resident = true;  // on the cards now
+    uint64_t bytes_per_card = 0, host_bytes = 0;
+  };
+  virtual TowerFacts tower_facts() const { return {}; }
+  virtual bool tower_busy() const { return false; }  // an image encode under way or waiting
+  virtual bool prefill_inputs_need_tower(const int32_t *tokens, int n) {
+    (void)tokens, (void)n;
+    return false;
+  }
+  virtual std::string tower_upload() { return "this model has no dynamic vision tower"; }
+  virtual void tower_release() {}
+  virtual int64_t vram_free_bytes() { return -1; }
+  virtual int64_t kv_page_bytes() const { return 0; }
   // One prefill call for several requests (EngineConfig::prefill_merge). A model whose call
   // can carry several sequences answers prefill_merge_max() > 1; prefill_mergeable(slot, tokens, n) = this slot's
   // call of n rows may share a call (it must be the call the slot would run alone: the model keeps a sequence's rows
@@ -325,6 +346,24 @@ class StepModel {
   virtual int64_t kv_free_tokens() const { return 0; }
   virtual bool kv_reserve(int slot, int64_t tokens) { (void)slot, (void)tokens; return true; }
   virtual void kv_release(int slot) { (void)slot; }
+  // Runtime resize of the pool (qwen38's extensible pool; memory/kv_resize.hpp has the rules). The engine calls these
+  // between steps, on its own thread:
+  //   kv_resizable(): the pool can change size while serving;
+  //   kv_resize_state(): the numbers the plan takes: pool, high water, least, most, and what the cards hold now (fit);
+  //   kv_resize_to(pages): grow or shrink the pool to `pages` (a size the plan allowed: at or above the high water, within
+  //     what fits), moving the physical memory; false with a reason leaves the pool as it was;
+  //   kv_slot_high_pages(slot): 1 + the highest page the slot holds (the engine drops parked sequences above a target).
+  struct KvResizeDone {
+    bool ok = false;
+    std::string reason;
+    int64_t released_bytes = 0;   // physical bytes given back, per card (the tightest)
+    int64_t committed_bytes = 0;  // physical bytes the pool holds now, per card (the tightest)
+  };
+  virtual bool kv_resizable() const { return false; }
+  virtual memory::KvResizeState kv_resize_state() { return {}; }
+  virtual KvResizeDone kv_resize_to(int64_t pages) { (void)pages; return {false, "the pool is fixed", 0, 0}; }
+  virtual int kv_slot_high_pages(int slot) const { (void)slot; return 0; }
+  virtual int64_t kv_committed_bytes() const { return 0; }
   // The prefix cache. snap_capacity() > 0: the model keeps snapshots of a slot's sequence state (what
   // is not in its KV pages: the recurrent states, a drafter's rings) and a request may continue another's sequence:
   //   snap_save(slot): the slot's state at its position, right after a prefill call, into the store: an id, or -1 when
@@ -410,6 +449,7 @@ struct BatchConfig {
   // (ms), from a cost model (fixed + per row) fitted to the engine's own recent prefill calls.
   // 0 = off: full prefill_chunk calls always.
   double prefill_stall_ms = 0;
+  double tower_demote_idle_s = 1800;  // --vision-tower dynamic: idle seconds on the cards before the tower goes back to host memory (tower.set demote_idle_s)
   // While any request decodes, a prompt prefilled in one call (it fits the call: a short
   // prompt) whose call is predicted longer than this (ms) runs in parts of whole layers with a decode
   // step between them (bit-identical to one call; its first token comes those steps later). Longer
@@ -546,6 +586,13 @@ class BatchEngine final : public Engine {
   void stop() override;
   void submit(uint64_t id, std::vector<int32_t> prompt, const SamplingParams &params) override;
   void cancel(uint64_t id) override;
+  // The step thread resizes the pool between steps and answers (without a running thread: the caller's, at once). Waits at
+  // most kResizeWaitS for the thread; a late answer is dropped, the resize still happens.
+  memory::KvResizeResult kv_resize(const memory::KvResizeAsk &ask) override;
+  static constexpr int kResizeWaitS = 120;
+  // The vision tower's placement (core/tower_placement.hpp): the step thread does it between steps (queued like kv_resize; run on
+  // the caller's thread before start() / after stop()). Without a dynamic tower: Engine's answer.
+  TowerResult tower_op(const TowerAsk &ask) override;
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
@@ -851,6 +898,8 @@ class BatchEngine final : public Engine {
   void lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b);
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
   void pc_clear();                  // every cache (the warm-up's end)
+  memory::KvResizeResult kv_resize_now(const memory::KvResizeAsk &ask);  // engine thread, between steps
+  TowerResult tower_run(const TowerAsk &ask);  // engine thread, between steps
   void pc_stats();
 
   StepModel &m_;
@@ -862,6 +911,18 @@ class BatchEngine final : public Engine {
   std::condition_variable cv_;
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
+  struct KvResizeJob {
+    memory::KvResizeAsk ask;
+    std::promise<memory::KvResizeResult> done;
+  };
+  std::vector<std::shared_ptr<KvResizeJob>> resizes_;  // asked of the pool, drained between steps
+  struct TowerJob {
+    TowerAsk ask;
+    std::promise<TowerResult> done;
+  };
+  std::vector<std::shared_ptr<TowerJob>> towers_;  // asked of the tower's placement, drained between steps
+  std::unique_ptr<TowerPort> tower_port_;      // over m_ and the KV pool (built with the engine when the model has a dynamic tower)
+  std::unique_ptr<TowerPlacement> tower_;
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;

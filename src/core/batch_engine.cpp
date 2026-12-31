@@ -151,6 +151,67 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
                  int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
   tiers_ = std::max(1, m_.rope_tiers());
   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
+  if (m_.tower_facts().dynamic) {
+    // The vision tower waits in host memory; an image prompt brings it up through the KV pool's room (core/tower_placement.hpp).
+    struct Port final : TowerPort {
+      explicit Port(BatchEngine &e) : e_(e) {}
+      uint64_t bytes_per_card() override { return e_.m_.tower_facts().bytes_per_card; }
+      uint64_t host_bytes() override { return e_.m_.tower_facts().host_bytes; }
+      // An encode under way, or an admitted prompt whose images are not encoded yet (it was admitted with the tower up and must find it
+      // there; asked only when the idle release is due or by hand, so the scan of the prompts is not paid every loop).
+      bool busy() override {
+        if (e_.in_pend_.has_value() || e_.m_.tower_busy()) return true;
+        for (const auto &a : e_.active_)
+          if (!a->inputs_ready && e_.m_.prefill_inputs_need_tower(a->prompt.data() + a->prefilled, static_cast<int>(a->prompt.size() - a->prefilled))) return true;
+        return false;
+      }
+      std::string make_room(uint64_t need) override {
+        StepModel &m = e_.m_;
+        const bool single = m.vram_free_bytes() < 0;  // free memory not measurable: one shrink by the whole need, trusted
+        for (int round = 0; round < 4; ++round) {
+          const int64_t free = m.vram_free_bytes();
+          if (free >= 0 && static_cast<uint64_t>(free) >= need) return {};
+          const int64_t deficit = free >= 0 ? static_cast<int64_t>(need) - free : static_cast<int64_t>(need);
+          if (!e_.kv_shared_ || !m.kv_resizable())
+            return "the cards have " + std::to_string(std::max<int64_t>(free, 0) >> 20) + " MiB free, the tower needs " + std::to_string(need >> 20) +
+                   " MiB, and the KV pool is fixed (a pool given as --kv-pool-tokens N, or not extensible)";
+          const int64_t pb = m.kv_page_bytes(), page_tokens = std::max<int64_t>(m.kv_page_tokens(), 1);
+          if (pb <= 0) return "the KV page size is not known: the pool cannot be shrunk by bytes";
+          const memory::KvResizeState ks = m.kv_resize_state();
+          const int64_t pool = m.kv_pool_tokens() / page_tokens;
+          if (pool <= ks.least) return "the KV pool is at one context (" + std::to_string(ks.least) + " blocks): it has nothing more to give";
+          // The bytes first; a physical object goes back whole, so a shrink returns a little less than the pages it drops: each further
+          // round asks for 64 MiB more.
+          const int64_t take = (deficit + pb - 1) / pb + round * std::max<int64_t>(1, (64ll << 20) / pb);
+          memory::KvResizeAsk ask;
+          ask.kind = memory::KvResizeAsk::Kind::blocks;
+          ask.blocks = std::max<int64_t>(pool - take, ks.least);
+          ask.partial = true;
+          ask.evict_parked = true;
+          const memory::KvResizeResult r = e_.kv_resize_now(ask);
+          if (!r.ok && r.blocks_after >= r.blocks_before) return "the KV pool could not give the room: " + r.reason;
+          if (single) return {};
+        }
+        const int64_t free = m.vram_free_bytes();
+        if (free >= 0 && static_cast<uint64_t>(free) >= need) return {};
+        return "the KV pool gave what its free blocks allowed and the cards still have " + std::to_string(std::max<int64_t>(free, 0) >> 20) + " MiB free of the " +
+               std::to_string(need >> 20) + " MiB the tower needs (running requests hold the rest)";
+      }
+      std::string upload() override { return e_.m_.tower_upload(); }
+      void release() override { e_.m_.tower_release(); }
+      void take_back() override {
+        if (!e_.kv_shared_ || !e_.m_.kv_resizable()) return;
+        memory::KvResizeAsk ask;
+        ask.kind = memory::KvResizeAsk::Kind::fit;
+        ask.partial = true;
+        (void)e_.kv_resize_now(ask);
+      }
+      BatchEngine &e_;
+    };
+    tower_port_ = std::make_unique<Port>(*this);
+    tower_ = std::make_unique<TowerPlacement>(
+        *tower_port_, TowerOptions{.demote_idle_s = cfg_.tower_demote_idle_s}, [] { return std::chrono::duration<double>(clock::now().time_since_epoch()).count(); }, m_.tower_facts().resident);
+  }
 }
 
 BatchEngine::~BatchEngine() {
@@ -202,10 +263,148 @@ void BatchEngine::cancel(uint64_t id) {
   cv_.notify_one();
 }
 
+memory::KvResizeResult BatchEngine::kv_resize(const memory::KvResizeAsk &ask) {
+  if (!thread_.joinable()) return kv_resize_now(ask);  // before start() / after stop(): nothing runs, the caller is the engine thread
+  auto job = std::make_shared<KvResizeJob>();
+  job->ask = ask;
+  std::future<memory::KvResizeResult> answer = job->done.get_future();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    resizes_.push_back(job);
+  }
+  cv_.notify_one();
+  if (answer.wait_for(std::chrono::seconds(kResizeWaitS)) != std::future_status::ready) {
+    memory::KvResizeResult r;
+    r.blocks_asked = ask.blocks;
+    r.reason = "the engine did not answer in " + std::to_string(kResizeWaitS) + " s; the resize is still queued";
+    return r;
+  }
+  try {
+    return answer.get();
+  } catch (const std::future_error &) {  // the engine stopped with the resize still queued
+    memory::KvResizeResult r;
+    r.blocks_asked = ask.blocks;
+    r.reason = "the engine stopped before the resize ran";
+    return r;
+  }
+}
+
+// Between steps, on the step thread: the planned resize of the shared KV pool (memory/kv_resize.hpp). With evict_parked a
+// shrink first drops the parked prefix-cache sequences that hold pages above the target (their pages are a cache); running
+// requests are never touched. Then the plan decides on the pool's numbers, and the model moves the memory.
+memory::KvResizeResult BatchEngine::kv_resize_now(const memory::KvResizeAsk &ask) {
+  using memory::KvResizeVerdict;
+  memory::KvResizeResult r;
+  r.block_tokens = m_.kv_page_tokens();
+  r.blocks_asked = ask.blocks;
+  const auto t0 = clock::now();
+  auto done = [&](bool ok) {
+    r.ok = ok;
+    r.ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    {
+      std::lock_guard<std::mutex> lk(stats_mu_);
+      if (!ok) stats_.kv_resize_refusals++;
+      else if (r.verdict == "grow") stats_.kv_resize_grows++;
+      else if (r.verdict == "shrink") stats_.kv_resize_shrinks++;
+    }
+    kv_stats();
+    return r;
+  };
+  if (!kv_shared_ || !m_.kv_resizable()) {
+    r.reason = "the KV pool is not extensible on this model (a fixed pool, or --kv-pool-tokens N)";
+    return done(false);
+  }
+  const int64_t page = std::max<int64_t>(m_.kv_page_tokens(), 1);
+  r.blocks_before = m_.kv_pool_tokens() / page;
+  r.blocks_after = r.blocks_before;
+  try {
+    if (ask.evict_parked && pc_on_ && ask.kind == memory::KvResizeAsk::Kind::blocks && ask.blocks > 0 && ask.blocks < r.blocks_before) {
+      for (int s = 0, n = std::min(m_.slots(), m_.max_rows()); s < n; ++s)
+        if (is_free(s) && m_.kv_slot_high_pages(s) > ask.blocks) {
+          pc_evict(s);
+          r.evicted_parked++;
+        }
+    }
+    const memory::KvResizePlan plan = memory::plan_kv_resize(m_.kv_resize_state(), ask);
+    r.verdict = memory::kv_resize_verdict_name(plan.verdict);
+    r.reason = plan.reason;
+    r.clamped = plan.clamped;
+    r.partial = plan.partial;
+    if (plan.verdict == KvResizeVerdict::refused) return done(false);
+    if (plan.verdict == KvResizeVerdict::unchanged) return done(true);
+    const StepModel::KvResizeDone d = m_.kv_resize_to(plan.pages);
+    r.released_bytes = d.released_bytes;
+    r.committed_bytes = d.committed_bytes;
+    if (!d.ok) {
+      r.verdict = "refused";
+      r.reason = d.reason;
+      return done(false);
+    }
+    r.blocks_after = m_.kv_pool_tokens() / page;
+    std::fprintf(stderr, "engine: KV pool %s %lld -> %lld blocks (%lld tokens)%s%s, %d parked sequences dropped, %.1f ms\n", r.verdict.c_str(),
+                 static_cast<long long>(r.blocks_before), static_cast<long long>(r.blocks_after), static_cast<long long>(r.blocks_after * page),
+                 plan.partial ? ", partial: " : "", plan.partial ? plan.reason.c_str() : "", r.evicted_parked,
+                 std::chrono::duration<double, std::milli>(clock::now() - t0).count());
+    return done(true);
+  } catch (const std::exception &e) {
+    r.verdict = "refused";
+    r.reason = std::string("the model refused: ") + e.what();
+    return done(false);
+  }
+}
+
+Engine::TowerResult BatchEngine::tower_op(const TowerAsk &ask) {
+  if (!tower_) return Engine::tower_op(ask);
+  if (!thread_.joinable()) return tower_run(ask);  // before start() / after stop(): nothing runs, the caller is the engine thread
+  auto job = std::make_shared<TowerJob>();
+  job->ask = ask;
+  std::future<TowerResult> answer = job->done.get_future();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    towers_.push_back(job);
+  }
+  cv_.notify_one();
+  if (answer.wait_for(std::chrono::seconds(kResizeWaitS)) != std::future_status::ready) {
+    TowerResult r;
+    r.reason = "the engine did not answer in " + std::to_string(kResizeWaitS) + " s; the request is still queued";
+    return r;
+  }
+  try {
+    return answer.get();
+  } catch (const std::future_error &) {  // the engine stopped with the request still queued
+    TowerResult r;
+    r.reason = "the engine stopped before the request ran";
+    return r;
+  }
+}
+
+// Between steps, on the step thread: the tower's policy and its moves (core/tower_placement.hpp). A policy change that moves the tower
+// (card: up) is applied before the answer, so the answer's state is the one after it.
+Engine::TowerResult BatchEngine::tower_run(const TowerAsk &ask) {
+  TowerResult r;
+  TowerPlacement::Outcome o;
+  switch (ask.op) {
+    case TowerAsk::Op::set: {
+      TowerPlacement::Set st;
+      if (ask.policy) st.policy = *ask.policy;
+      if (ask.demote_idle_s) st.demote_idle_s = *ask.demote_idle_s;
+      if (ask.card_reserve_mib) st.card_reserve_mib = *ask.card_reserve_mib;
+      o = tower_->set(st);
+      if (o.ok) tower_->advance();
+      break;
+    }
+    case TowerAsk::Op::promote: o = tower_->promote(); break;
+    case TowerAsk::Op::demote: o = tower_->demote(); break;
+  }
+  r.ok = o.ok, r.reason = o.reason, r.changes = std::move(o.changes);
+  return r;
+}
+
 Stats BatchEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
   Stats s = stats_;
   s.loop_s = loop_clock_.read();
+  if (tower_) s.tower = tower_->view();
   return s;
 }
 
@@ -1825,6 +2024,15 @@ void BatchEngine::kv_stats() {
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.kv_pool_tokens = pool;
   stats_.kv_used_tokens = pool > 0 ? pool - m_.kv_free_tokens() : 0;
+  // The pages parked prefix-cache sequences hold (their slot has no request): a request that needs pages takes them first
+  // (free_cached), so they are free the way vLLM's cached-free blocks are. A page a parked slot shares with a running one
+  // is counted in both; the sum stays within the pages in use.
+  int64_t parked = 0;
+  if (pool > 0 && pc_on_)
+    for (int s = 0, n = std::min(m_.slots(), m_.max_rows()); s < n; ++s)
+      if (is_free(s)) parked += m_.kv_held_tokens(s);
+  stats_.kv_cached_free_tokens = std::min(parked, stats_.kv_used_tokens);
+  stats_.kv_committed_bytes = m_.kv_committed_bytes();
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
@@ -1871,6 +2079,13 @@ bool BatchEngine::pf_group_leave(uint64_t id) {
 bool BatchEngine::inputs_wait(Req &r, double budget_ms) {
   if (r.inputs_ready) return false;
   const int rest = static_cast<int>(r.prompt.size() - r.prefilled);
+  if (tower_ && m_.prefill_inputs_need_tower(r.prompt.data() + r.prefilled, rest) && !tower_->ensure()) {
+    // The tower is not on the cards and could not be brought there yet. Admission brings it up before a prompt takes a slot and the idle
+    // release leaves it while an admitted prompt needs it (Port::busy), so this is not reached in a run; if it is, the prompt waits (the
+    // next try after TowerPlacement::kRetryS), the other streams decode meanwhile.
+    if (budget_ms <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));  // nothing decodes: not a spin
+    return true;
+  }
   if (!m_.prefill_inputs_begin(r.slot, r.prompt.data() + r.prefilled, rest)) {
     r.inputs_ready = true;
     return false;
@@ -1881,6 +2096,7 @@ bool BatchEngine::inputs_wait(Req &r, double budget_ms) {
 }
 
 void BatchEngine::inputs_part(double budget_ms) {
+  if (tower_) tower_->note_use();
   const auto t0 = clock::now();
   bool done = m_.prefill_inputs_advance(budget_ms);
   while (!done && budget_ms <= 0) done = m_.prefill_inputs_advance(budget_ms);
@@ -2621,6 +2837,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
 void BatchEngine::loop() {
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
+  std::vector<std::shared_ptr<KvResizeJob>> resizes;
+  std::vector<std::shared_ptr<TowerJob>> towers;
   log_at_ = clock::now();
   while (true) {
     const bool idle = active_.empty() && waiting_.empty() && resume_.empty();
@@ -2634,15 +2852,17 @@ void BatchEngine::loop() {
         while (more) {
           lk.unlock();
           lend_park_timeout();
+          if (tower_) tower_->advance();  // idle: an idle tower goes back to host memory
           int n = 0;
           do {
             n = m_.idle_work(kIdleBudget);
             std::lock_guard<std::mutex> l2(mu_);
-            if (stop_ || !submits_.empty() || !cancels_.empty()) break;
+            if (stop_ || !submits_.empty() || !cancels_.empty() || !resizes_.empty() || !towers_.empty()) break;
           } while (n > 0);
-          const double w = lend_park_wait_s();
+          double w = lend_park_wait_s();
+          if (const double tw = tower_ ? tower_->wait_s() : -1.0; tw >= 0 && (w < 0 || tw < w)) w = tw;
           lk.lock();
-          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty(); };
+          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty() || !resizes_.empty() || !towers_.empty(); };
           if (w < 0) {
             cv_.wait(lk, wake);
             more = false;
@@ -2654,8 +2874,15 @@ void BatchEngine::loop() {
       if (stop_) return;
       submits.swap(submits_);
       cancels.swap(cancels_);
+      resizes.swap(resizes_);
+      towers.swap(towers_);
     }
     if (idle) switch_phase(LoopClock::Phase::decode);
+    for (auto &job : resizes) job->done.set_value(kv_resize_now(job->ask));  // the pool's resizes, between steps
+    resizes.clear();
+    for (auto &job : towers) job->done.set_value(tower_run(job->ask));  // the tower's placement, between steps
+    towers.clear();
+    if (tower_) tower_->advance();
     events_.clear();
     for (auto &s : submits) waiting_.push_back(std::move(s));
     submits.clear();
@@ -2773,6 +3000,7 @@ void BatchEngine::loop() {
     } elig{waiting_, {}};
     for (size_t i = 0; i < waiting_.size(); ++i)
       if (!waiting_[i].held) elig.idx.push_back(i);
+    bool tower_blocked = false;  // a prompt with an image waits for the vision tower (core/tower_placement.hpp): it holds no KV pages meanwhile
     while (!kv_blocked && resume_.empty() && elig.size() > 0 && free_slots_.size() > nheld) {
       const auto now = clock::now();
       const size_t ke = admission_pick(
@@ -2802,6 +3030,14 @@ void BatchEngine::loop() {
                            static_cast<unsigned long long>(w.id), static_cast<unsigned long long>(b->id), static_cast<long long>(cut), w.prompt.size(), b->prefilled);
             std::lock_guard<std::mutex> lk(stats_mu_);
             stats_.prefix_holds++;
+            continue;
+          }
+          // An image prompt brings the vision tower up before it takes a slot: the room comes from the KV pool, and the pages this request
+          // would hold sit above the ones the shrink has to free. Not yet (the pool is held, the upload failed): it waits in the queue, the
+          // requests behind it go on, the next try is TowerPlacement::kRetryS later.
+          if (tower_ && m_.prefill_inputs_need_tower(w.prompt.data(), static_cast<int>(w.prompt.size())) && !tower_->ensure()) {
+            tower_blocked = true;
+            elig.idx.erase(elig.idx.begin() + static_cast<std::ptrdiff_t>(ke));
             continue;
           }
           slot = place(w.prompt, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
@@ -2873,6 +3109,7 @@ void BatchEngine::loop() {
       std::lock_guard<std::mutex> lk(stats_mu_);
       stats_.running = static_cast<uint32_t>(active_.size());
     }
+    if (tower_blocked && active_.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(5));  // only prompts waiting for the tower: not a spin
 
     Histogram ttft_add, prefill_add;
     StepHistogram step_add;

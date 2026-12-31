@@ -16,12 +16,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "xenithium/core/tower_placement.hpp"
+#include "xenithium/memory/kv_resize.hpp"
 
 
 namespace xenithium::core {
@@ -277,7 +281,14 @@ struct Stats {
   uint32_t slots = 0;  // requests that run at once; 0 = unlimited (nothing ever waits)
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
-  int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  int64_t kv_pool_tokens = 0, kv_used_tokens = 0, kv_cached_free_tokens = 0;  // the pages parked prefix-cache sequences hold count free
+  // (vLLM's cached-free blocks)
+  // The pool's runtime resizes (runtime control, kv.resize / kv.fit): grown, shrunk, refused; the physical KV memory it holds
+  // per card now (the tightest card), bytes (0: the model does not report it).
+  uint64_t kv_resize_grows = 0, kv_resize_shrinks = 0, kv_resize_refusals = 0;
+  int64_t kv_committed_bytes = 0;
+  // The vision tower's placement (--vision-tower dynamic; core/tower_placement.hpp): present = false on an engine without one.
+  TowerView tower;
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they
@@ -326,6 +337,36 @@ class Engine {
   // The occupied slots as of the last step (copied under the engine's stats lock: the step thread publishes, the
   // caller never waits on a step). An engine that does not report slots returns none.
   virtual std::vector<SlotInfo> slots() const { return {}; }
+  // Resize the shared KV pool while serving (vLLM's runtime control: kv.resize, kv.fit; memory/kv_resize.hpp for the rules).
+  // Done by the step thread between steps; the caller waits for the answer. The default: this engine's pool is fixed.
+  virtual memory::KvResizeResult kv_resize(const memory::KvResizeAsk &ask) {
+    memory::KvResizeResult r;
+    r.blocks_asked = ask.blocks;
+    r.reason = "this engine's KV pool cannot be resized";
+    return r;
+  }
+  // The vision tower's placement while serving (vLLM's runtime control tower.set, tower.promote, tower.demote; core/tower_placement.hpp).
+  // The engine thread does the move between steps (the KV pool gives or takes the room); the answer says what changed or why not.
+  struct TowerAsk {
+    enum class Op : uint8_t { set, promote, demote };
+    Op op = Op::set;
+    std::optional<std::string> policy;       // set: dynamic | card
+    std::optional<double> demote_idle_s;     // set
+    std::optional<int> card_reserve_mib;     // set
+  };
+  struct TowerResult {
+    bool ok = false;
+    bool restart_required = false;  // refused: only a start with --vision-tower dynamic gets there
+    std::string reason;
+    std::map<std::string, std::pair<std::string, std::string>> changes;
+  };
+  virtual TowerResult tower_op(const TowerAsk &ask) {
+    (void)ask;
+    TowerResult r;
+    r.restart_required = true;
+    r.reason = "no dynamic vision tower in this engine: the tower's placement is chosen at start (--vision 1 --vision-tower dynamic)";
+    return r;
+  }
 };
 
 }  // namespace xenithium::core
