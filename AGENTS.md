@@ -100,10 +100,15 @@ card keeps all its memory for the model."
   card, no checkpoint. Without the toolchain it also builds by hand:
   `clang++ -std=c++20 -I include tests/test_vision_cpu.cpp src/arch/common/vision_cpu.cpp src/kernels/encoder/vit_cpu.cpp
   src/kernels/encoder/vit_ref.cpp src/kernels/pack.cpp src/model/checkpoint.cpp src/util/json.cpp -pthread`.
+- `XEN_VISION_READER` (`gpu|cpu`, default `gpu`, `--vision-reader`) in the model-network catalog and the
+  `Capability::cpu_vision` it needs — carried by qwen35 and qwen38 alone, the two Qwen3-VL-family archs on the shared
+  `VisionStore` (muse_glimmer and nemochonk keep `C::vision` only), so `kCapabilityCount` is 30. Greyed unless
+  `XEN_VISION` is on; the option's initialiser is `gpu`, so off it reads nothing and is byte-equal. `test_settings`
+  covers the capability gate per arch, the needs rule, the closed list's refusal and the default.
 
 **Next.**
-1. A settings knob in `src/settings/catalog/` plus plumbing in `src/serve/backend.cpp` (`vision_plan` /
-   `load_vision`) so the CPU path reserves no per-card VRAM.
+1. Plumbing in `src/serve/backend.cpp` (`vision_plan` / `load_vision`) so the CPU path reserves no per-card VRAM — the
+   `XEN_VISION_READER` setting is in (Done, above); the backend that honours it is the other half.
 2. Tests: the tower against the goldens (needs the toolchain env and the checkpoint), and the identity gate proving
    the GPU path is unchanged when the switch is off.
 
