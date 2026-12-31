@@ -97,7 +97,7 @@ xenithium_host(xenithium_memory)
 target_link_libraries(xenithium_memory PUBLIC xenithium_util xenithium_settings ${CMAKE_DL_LIBS})
 
 # ---- device libraries ------------------------------------------------------------------------------------------------
-add_library(xenithium_rt STATIC rt/l0.cpp rt/device.cpp rt/fabric.cpp rt/card.cpp)
+add_library(xenithium_rt STATIC rt/l0.cpp rt/vmm.cpp rt/device.cpp rt/fabric.cpp rt/card.cpp)
 xenithium_sycl(xenithium_rt)
 target_link_libraries(xenithium_rt PUBLIC xenithium_util Threads::Threads)
 
