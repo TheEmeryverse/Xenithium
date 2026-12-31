@@ -80,6 +80,7 @@ target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_D
 xenithium_test(nemochonk-vision-host LIBS xenithium_model)  # NemoChonk's Pixtral config, sizing, OpenCV INTER_AREA pixels, patches, RoPE, markers
 target_compile_definitions(xenithium-test-nemochonk-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(vision-cpu LIBS xenithium_model)  # the CPU vision tower (issue #149): the loader on synthetic shards, the encode's determinism, threads, the degenerate input, the refusals
+xenithium_test(vision-cpu-real TIMEOUT 600 LIBS xenithium_model)  # the CPU tower on the real checkpoint (issue #149): the production weights loaded and one real image encoded on the host; skipped without XEN_TEST_MODEL
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
