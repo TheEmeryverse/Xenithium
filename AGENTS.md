@@ -87,16 +87,25 @@ card keeps all its memory for the model."
   (bf16 bits in, fp32 accumulation and post-ops, one final rounding). It is in the encoder family's `REF` list, so
   it compiles into the host-only `xenithium_pack` library the server links. A naive triple loop for now; an
   AVX2 / AVX-512 BF16 GEMM is a follow-up.
+- `include/xenithium/arch/common/vision_cpu.hpp` + `src/arch/common/vision_cpu.cpp` — the host CPU tower:
+  `load_vision_cpu_weights` (the checkpoint's `model.visual.*` into host RAM — bf16 as bits, the norms widened to
+  fp32) and `VisionTowerCpu::encode`, the single-card pipeline of `vision.cpp` (embed, position grid, the blocks'
+  norm → qkv → rope → attention → proj+residual → norm2 → fc1 → fc2+residual, the merger) over `vit_linear_cpu` and
+  the `vit_ref` references, into the caller's `[tokens][out_hidden]` bf16 rows. A `HOST` source of
+  `src/arch/common` (it compiles into `xenithium_model`, which links `xenithium_pack`); stateless, so several threads
+  may encode at once.
+- `tests/test_vision_cpu.cpp`, registered as `xenithium_test(vision-cpu LIBS xenithium_model)` — the loader on a
+  synthetic shard (bit-for-bit, the norms widened), the encode's determinism, the same bits with two encodes at
+  once, a changed patch, the all-zero degenerate tower, the refusals. Synthetic weights: it runs on any host, no
+  card, no checkpoint. Without the toolchain it also builds by hand:
+  `clang++ -std=c++20 -I include tests/test_vision_cpu.cpp src/arch/common/vision_cpu.cpp src/kernels/encoder/vit_cpu.cpp
+  src/kernels/encoder/vit_ref.cpp src/kernels/pack.cpp src/model/checkpoint.cpp src/util/json.cpp -pthread`.
 
 **Next.**
-1. A host CPU ViT tower mirroring the single-card path of `src/arch/common/vision.cpp` — embed, position grid, the
-   blocks (norm1 → qkv → rope → attention → proj+residual → norm2 → fc1+gelu → fc2+residual), then the merger —
-   built from `vit_linear_cpu` and the host references in `src/kernels/encoder/vit_ref.cpp`. Home it in
-   `src/arch/common/` as a `HOST` source (it compiles into `xenithium_model`, which links `xenithium_pack`).
-2. A settings knob in `src/settings/catalog/` plus plumbing in `src/serve/backend.cpp` (`vision_plan` /
+1. A settings knob in `src/settings/catalog/` plus plumbing in `src/serve/backend.cpp` (`vision_plan` /
    `load_vision`) so the CPU path reserves no per-card VRAM.
-3. Tests: a host test of the tower against the goldens, and the identity gate proving the GPU path is unchanged
-   when the switch is off.
+2. Tests: the tower against the goldens (needs the toolchain env and the checkpoint), and the identity gate proving
+   the GPU path is unchanged when the switch is off.
 
 **Gotchas.**
 - The GPU `vit_linear` / `vit_attention` are not bit-exact against a host loop; the gate is the whole tower against
