@@ -163,7 +163,7 @@ constexpr Setting kEntries[] = {
          "Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.\n"
          "Note: when the pool runs out, the newest stream pauses and recomputes later. Nothing is lost."},
     {.key = "XEN_GPU_MEMORY_UTILIZATION", .flag = "--gpu-memory-utilization", .label = "GPU memory utilization", .group = Group::capacity,
-     .kind = Kind::real, .bounds = {.lo = 0, .hi = 1, .lo_open = true, .choices = kGpuMemoryUtilizationChoices}, .bind = bind<&serve::Options::gpu_memory_utilization>(),
+     .kind = Kind::real, .bounds = {.lo = 0, .hi = 1, .choices = kGpuMemoryUtilizationChoices, .lo_open = true}, .bind = bind<&serve::Options::gpu_memory_utilization>(),
      .unit = "of each card", .value_hint = "F", .moves_memory = true,
      .brief = "The fraction of each card's memory the server may occupy, as in vLLM. With `--kv-pool-tokens auto` the KV pool takes what is left of "
          "it after the weights, the experts, the warm-up and the graph capture, measured on the cards then, and keeps `--reserve` free.\n"
@@ -181,7 +181,7 @@ constexpr Setting kEntries[] = {
      .brief = "qwen38 with `--kv-pool-tokens auto`: log the tightest card's free memory after the KV pool's memory is mapped and again after every "
          "committed page was written once (the driver counts memory as used only when it is written). Off by default; `1` turns it on."},
     {.key = "XEN_ENABLE_RUNTIME_CONTROL", .flag = "--enable-runtime-control", .label = "Runtime control of the KV pool", .group = Group::capacity,
-     .kind = Kind::toggle, .bind = bind<&serve::Options::enable_runtime_control>(), .presence_flag = true, .value_hint = "0|1", .moves_memory = true,
+     .kind = Kind::toggle, .bind = bind<&serve::Options::enable_runtime_control>(), .value_hint = "0|1", .presence_flag = true, .moves_memory = true,
      .brief = "Switches on vLLM's runtime control routes, for admins (a loopback peer, or the admin token): `GET /runtime_control` reads the KV pool "
          "(blocks, held, parked, free, the physical memory it holds), `POST /runtime_control/kv.resize` with `{\"blocks\": N}` grows or shrinks it "
          "while serving, `POST /runtime_control/kv.fit` grows it to everything the cards hold now.\n"
